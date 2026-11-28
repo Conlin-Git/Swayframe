@@ -36,7 +36,8 @@ actor ThumbnailCache {
     private let folder: URL
     private let session: URLSession
     private let memory = NSCache<NSString, Thumbnail>()
-    private var pending: [String: Task<Thumbnail?, Never>] = [:]
+    private var pending: [String: Task<(Thumbnail, Data?)?, Never>] = [:]
+    private var generation = 0
     private var storesSinceCleanup = 31
 
     init(folder: URL, session: URLSession? = nil) {
@@ -52,42 +53,82 @@ actor ThumbnailCache {
         memory.totalCostLimit = 32 * 1024 * 1024
     }
 
-    func thumbnail(for source: ThumbnailSource) async -> Thumbnail? {
+    func thumbnail(for source: ThumbnailSource, deferMiss: Bool) async -> Thumbnail? {
+        guard !Task.isCancelled else { return nil }
         let key = source.cacheKey()
         if let cached = memory.object(forKey: key as NSString) { return cached }
-        if let task = pending[key] { return await task.value }
+        let activeGeneration = generation
+        // Let transient grid cells leave the viewport before starting file or network work.
+        if deferMiss && pending[key] == nil {
+            do { try await Task.sleep(for: .milliseconds(65)) } catch { return nil }
+            guard !Task.isCancelled, activeGeneration == generation else { return nil }
+            if let cached = memory.object(forKey: key as NSString) { return cached }
+        }
+        if let task = pending[key] {
+            let result = await task.value
+            return generation == activeGeneration ? result?.0 : nil
+        }
 
         let destination = folder.appendingPathComponent(key).appendingPathExtension("jpg")
         let session = self.session
-        let task = Task.detached(priority: .utility) { () -> Thumbnail? in
+        let task = Task.detached(priority: .utility) { () -> (Thumbnail, Data?)? in
             let files = FileManager.default
             if let data = try? Data(contentsOf: destination), let cached = Self.decode(data) {
                 let modified = (try? destination.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                 if let modified, Date().timeIntervalSince(modified) > 86_400 {
                     try? files.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
                 }
-                return Thumbnail(cached)
+                return (Thumbnail(cached), nil)
             }
 
             guard let image = await Self.makeThumbnail(from: source, session: session) else { return nil }
-            if let data = Self.jpeg(image) {
-                try? files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: destination, options: .atomic)
-            }
-            return Thumbnail(image)
+            return (Thumbnail(image), Self.jpeg(image))
         }
         pending[key] = task
         let result = await task.value
+        guard generation == activeGeneration else { return nil }
         pending[key] = nil
-        if let result {
-            memory.setObject(result, forKey: key as NSString, cost: result.image.bytesPerRow * result.image.height)
-            storesSinceCleanup += 1
-            if storesSinceCleanup >= 32 {
-                storesSinceCleanup = 0
-                pruneDisk()
+        if let (thumbnail, jpeg) = result {
+            if let jpeg {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try? jpeg.write(to: destination, options: .atomic)
+                storesSinceCleanup += 1
+                if storesSinceCleanup >= 32 {
+                    storesSinceCleanup = 0
+                    pruneDisk()
+                }
             }
+            memory.setObject(thumbnail, forKey: key as NSString, cost: thumbnail.image.bytesPerRow * thumbnail.image.height)
         }
-        return result
+        return result?.0
+    }
+
+    func clear() throws {
+        generation += 1
+        pending.values.forEach { $0.cancel() }
+        pending.removeAll()
+        memory.removeAllObjects()
+        storesSinceCleanup = 31
+        for entry in try cachedFiles() { try FileManager.default.removeItem(at: entry.url) }
+    }
+
+    func diskUsage() throws -> Int64 {
+        try cachedFiles().reduce(0) { $0 + $1.bytes }
+    }
+
+    private func cachedFiles() throws -> [(url: URL, bytes: Int64)] {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: folder.path),
+              try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { return [] }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let files = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+        return try files.filter { $0.pathExtension == "jpg" }.compactMap { file in
+            let name = file.deletingPathExtension().lastPathComponent
+            guard name.utf8.count == 64, name.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+            let values = try file.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+            return (file, Int64(values.fileSize ?? 0))
+        }
     }
 
     private func pruneDisk() {
@@ -143,17 +184,25 @@ actor ThumbnailCache {
 struct CachedArtwork: View {
     let source: ThumbnailSource?
     var contentMode: ContentMode = .fill
+    var inScrollingGrid = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thumbnail: Thumbnail?
+    @State private var failedSource: ThumbnailSource?
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                Color(red: 0.12, green: 0.14, blue: 0.20)
+                panelBackground.overlay(Color.primary.opacity(0.055))
                 if let thumbnail {
                     Image(decorative: thumbnail.image, scale: 1)
                         .resizable().aspectRatio(contentMode: contentMode)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
+                } else if inScrollingGrid, let source, source != failedSource {
+                    Image(systemName: "photo")
+                        .font(.system(size: 20, weight: .light))
+                        .foregroundStyle(panelAccent.opacity(0.7))
+                        .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
                 } else {
                     Image(systemName: "film").foregroundStyle(.secondary)
                 }
@@ -161,9 +210,13 @@ struct CachedArtwork: View {
         }
         .task(id: source) {
             thumbnail = nil
+            failedSource = nil
             guard let source else { return }
-            let cached = await ThumbnailCache.shared.thumbnail(for: source)
-            if !Task.isCancelled { thumbnail = cached }
+            let cached = await ThumbnailCache.shared.thumbnail(for: source, deferMiss: inScrollingGrid)
+            if !Task.isCancelled {
+                if cached == nil { failedSource = source }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { thumbnail = cached }
+            }
         }
         .accessibilityHidden(true)
     }

@@ -1,9 +1,6 @@
 import AppKit
 import SwiftUI
 
-let panelBackground = Color(red: 0.073, green: 0.082, blue: 0.106)
-let panelAccent = Color(red: 0.67, green: 0.73, blue: 1)
-let panelSeparator = Color.white.opacity(0.09)
 
 struct TransferProgress: Sendable {
     let received: Int64
@@ -174,11 +171,12 @@ struct DownloadsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Label("下载", systemImage: "arrow.down.to.line").font(.title2.weight(.semibold))
+                Label("下载", systemImage: "arrow.down.to.line").labelStyle(CenteredIconLabelStyle(iconWidth: 24)).font(.title2.weight(.semibold))
                 Spacer()
                 Picker("下载", selection: $tab) {
                     ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
+                .actionPointer()
                 .labelsHidden().pickerStyle(.segmented).fixedSize()
             }
             .padding(20)
@@ -197,10 +195,10 @@ struct DownloadsView: View {
     @ViewBuilder private var taskList: some View {
         if center.entries.isEmpty {
             ContentUnavailableView("暂无下载任务", systemImage: "arrow.down.to.line",
-                                   description: Text("选择「下载 4K 并应用」后，进度会显示在这里。"))
+                                   description: Text("下载壁纸时，进度会显示在这里。"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
+            SlimScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(center.entries) { entry in
                         row(entry)
@@ -212,7 +210,7 @@ struct DownloadsView: View {
     }
 
     private func row(_ entry: DownloadCenter.Entry) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             Image(systemName: entry.status == .completed ? "checkmark.circle.fill" : "film")
                 .foregroundStyle(entry.status == .completed ? Color.green : Color.secondary)
                 .frame(width: 20, height: 20).accessibilityHidden(true)
@@ -236,13 +234,14 @@ struct DownloadsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             if entry.status == .running {
                 Button { cancel(entry.id) } label: {
-                    Text("取消").font(.caption.weight(.medium)).foregroundStyle(.white)
+                    Text("取消").font(.caption.weight(.medium)).foregroundStyle(.primary)
                         .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                        .background(Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SurfaceButtonStyle(radius: 7))
             } else if let file = entry.file {
                 Button("显示文件") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    .actionPointer()
                     .buttonStyle(.borderless)
             }
         }
@@ -261,8 +260,7 @@ struct AboutWallpaperView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Image(nsImage: Bundle.main.image(forResource: "AppIcon") ?? NSApp.applicationIconImage)
-                .resizable().scaledToFit()
+            ApplicationIcon()
                 .frame(width: 86, height: 86)
                 .padding(.bottom, 15).accessibilityHidden(true)
 
@@ -277,14 +275,17 @@ struct AboutWallpaperView: View {
                 GridRow {
                     Text("作者").foregroundStyle(.secondary)
                     Link("Conlin", destination: URL(string: "https://github.com/Conlin-Git")!)
+                        .actionPointer()
                 }
                 GridRow {
                     Text("项目地址").foregroundStyle(.secondary)
                     Link(ReleaseUpdater.repository, destination: ReleaseUpdater.repositoryPage)
+                        .actionPointer()
                 }
                 GridRow {
                     Text("问题反馈").foregroundStyle(.secondary)
                     Link("GitHub Issues", destination: ReleaseUpdater.repositoryPage.appendingPathComponent("issues"))
+                        .actionPointer()
                 }
             }
             .font(.callout).padding(.top, 25)
@@ -313,9 +314,10 @@ struct AboutWallpaperView: View {
                             .padding(.horizontal, 13).padding(.vertical, 6)
                             .background(panelAccent.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SurfaceButtonStyle(radius: 7))
                     if let page = updater.notice?.releasePage {
                         Link("打开发布页", destination: page)
+                            .actionPointer()
                     }
                 }
                 .frame(minHeight: 27)

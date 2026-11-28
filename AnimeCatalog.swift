@@ -3,6 +3,15 @@ import Combine
 import CryptoKit
 import Foundation
 
+enum CatalogResolution: String, Codable, Sendable {
+    case uhd = "4K"
+    case original = "原片"
+
+    var pixels: CGSize? {
+        self == .uhd ? CGSize(width: 3840, height: 2160) : nil
+    }
+}
+
 struct AnimeVideo: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let title: String
@@ -13,12 +22,21 @@ struct AnimeVideo: Codable, Equatable, Identifiable, Sendable {
     let fallbackThumbnailURL: URL?
     let tags: [Int]?
     let origin: AnimeSource?
+    var catalogCategory: LibraryCategory?
+    var catalogResolution: CatalogResolution?
+
+    var resolution: CatalogResolution { catalogResolution ?? .uhd }
+    static let originalQualityFolder = "catalog-original"
+    var originalFolder: String {
+        if source != .catalog { return source.rawValue }
+        return resolution == .original ? Self.originalQualityFolder : "anime"
+    }
 
     var source: AnimeSource { origin ?? .catalog }
 
     func cachedWallpaper(in cache: URL, preview: Bool = false) -> Wallpaper {
         let name = preview ? "preview-\(id).mp4" : "\(id).mp4"
-        let folder = source == .catalog ? "anime" : source.rawValue
+        let folder = preview && source == .catalog ? "anime" : originalFolder
         return Wallpaper(title: title, url: cache.appendingPathComponent(folder, isDirectory: true).appendingPathComponent(name))
     }
 
@@ -28,11 +46,11 @@ struct AnimeVideo: Codable, Equatable, Identifiable, Sendable {
         if FileManager.default.fileExists(atPath: wallpaper.url.path) { return wallpaper }
         if source == .catalog {
             guard let remote = preview ? previewURL : downloadURL else { throw WallpaperError.sourceUnavailable }
-            return try await wallpaper.download(from: remote, require4K: !preview, session: session, progress: progress)
+            return try await wallpaper.download(from: remote, expectedSize: preview ? nil : resolution.pixels, session: session, progress: progress)
         }
         let details = try await ExternalAnimeCatalog.details(self)
         guard let remote = preview ? details.preview : details.download else { throw WallpaperError.sourceUnavailable }
-        return try await wallpaper.download(from: remote, require4K: !preview, session: session, progress: progress,
+        return try await wallpaper.download(from: remote, expectedSize: preview ? nil : resolution.pixels, session: session, progress: progress,
                                             headers: details.headers, acceptedHost: source.host)
     }
 }
@@ -86,11 +104,11 @@ struct AnimeSeries: Equatable, Sendable {
 }
 
 struct AnimeQuery: Equatable, Sendable {
+    let category: LibraryCategory
     let series: AnimeSeries?
     let keywords: String
-    let source: AnimeSource
+    private(set) var source: AnimeSource
 
-    static let suggestions = ["持剑", "月夜", "龙", "原神", "鸣潮", "星穹铁道"]
     private static let translations = [
         "持剑": "sword", "月夜": "moon", "龙": "dragon", "国风": "chinese",
         "原神": "genshin", "鸣潮": "wuthering waves", "星穹铁道": "honkai star rail",
@@ -102,13 +120,25 @@ struct AnimeQuery: Equatable, Sendable {
         ([series.title] + series.aliases).map { (name: normalize($0), series: series) }
     }.sorted { $0.name.count > $1.name.count }
 
-    init(_ input: String, source: AnimeSource = .catalog) {
+    init(_ input: String, source: AnimeSource = .catalog, category: LibraryCategory = .anime) {
         self.source = source
+        self.category = category
         let text = Self.normalize(input)
+        guard category == .anime else {
+            series = nil
+            keywords = text == Self.normalize(category.rawValue) ? "" : text
+            return
+        }
         let seriesName = Self.seriesNames.first { text == $0.name || text.hasPrefix($0.name + " ") }
         series = seriesName?.series
         let remainder = seriesName.map { text.dropFirst($0.name.count) } ?? text[...]
         keywords = remainder.split(separator: " ").map { Self.translations[String($0)] ?? String($0) }.joined(separator: " ")
+    }
+
+    func forSource(_ source: AnimeSource) -> Self {
+        var copy = self
+        copy.source = source
+        return copy
     }
 
     func matches(_ video: AnimeVideo) -> Bool {
@@ -138,6 +168,10 @@ struct AnimeQuery: Equatable, Sendable {
     }
 
     var cacheIdentity: String {
+        if category != .anime {
+            let genre = "genre|\(category.rawValue)|\(keywords)"
+            return source == .catalog ? genre : "\(source.rawValue)|\(genre)"
+        }
         let tagIDs = series?.tags.map(String.init).joined(separator: ",") ?? ""
         let terms = "\(series?.title ?? "")|\(tagIDs)|\(keywords)"
         return source == .catalog ? terms : "\(source.rawValue)|\(terms)"
@@ -158,7 +192,7 @@ enum AnimeCatalog {
     private static let downloadPattern = try! NSRegularExpression(pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*[\"'](https://livewallpapers4free\.com/download/[0-9]+/?)[\"'][^>]*>(.*?)</a>"#)
     private static let entityPattern = try! NSRegularExpression(pattern: #"&(#x[0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt|nbsp|times|ndash|mdash|rsquo|lsquo);"#)
 
-    struct Page: Codable, Sendable {
+    struct Page: Codable, Equatable, Sendable {
         let items: [AnimeVideo]
         let total: Int
         let next: Int?
@@ -195,15 +229,32 @@ enum AnimeCatalog {
 
     static func fetch(query: AnimeQuery, page: Int, session: URLSession = .shared) async throws -> Page {
         if query.source != .catalog { return try await ExternalAnimeCatalog.fetch(query: query, page: page) }
+        guard let term = query.category.catalogTerm else { throw WallpaperError.sourceUnavailable }
+        var categories = query.category == .mmd ? [] : [70] // 4K directory
+        var tags = query.series?.tags ?? []
+        var excludedCategories: [Int] = []
+        var excludedTags: [Int] = []
+        switch term {
+        case let .category(id): categories.insert(id, at: 0)
+        case let .tags(ids): tags = ids
+        case .unclassified:
+            for genre in LibraryCategory.genres {
+                switch genre.catalogTerm {
+                case let .category(id): excludedCategories.append(id)
+                case let .tags(ids): excludedTags.append(contentsOf: ids)
+                case .unclassified, nil: break
+                }
+            }
+        }
         var address = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
-        var parameters = [URLQueryItem(name: "categories[terms]", value: "4,70"),
-                          URLQueryItem(name: "categories[operator]", value: "AND"),
-                          URLQueryItem(name: "_fields", value: "id,title,link,content,categories,tags,_links,_embedded"),
+        var parameters = [URLQueryItem(name: "_fields", value: "id,title,link,content,categories,tags,_links,_embedded"),
                           URLQueryItem(name: "_embed", value: "wp:featuredmedia"),
                           URLQueryItem(name: "per_page", value: String(pageSize)),
                           URLQueryItem(name: "page", value: String(page))]
-        if let series = query.series, !series.tags.isEmpty {
-            parameters.append(URLQueryItem(name: "tags", value: series.tags.map(String.init).joined(separator: ",")))
+        if !categories.isEmpty { parameters.append(URLQueryItem(name: "categories[operator]", value: "AND")) }
+        for (key, ids) in [("categories[terms]", categories), ("tags", tags),
+                           ("categories_exclude", excludedCategories), ("tags_exclude", excludedTags)] where !ids.isEmpty {
+            parameters.append(URLQueryItem(name: key, value: ids.map(String.init).joined(separator: ",")))
         }
         let search = query.series?.tags.isEmpty == true ? query.sourceText : query.keywords
         if !search.isEmpty { parameters.append(URLQueryItem(name: "search", value: search)) }
@@ -213,32 +264,39 @@ enum AnimeCatalog {
         guard let response = rawResponse as? HTTPURLResponse, response.statusCode == 200,
               response.url?.scheme == "https", response.url?.host == host else { throw URLError(.badServerResponse) }
         let posts = try JSONDecoder().decode([Post].self, from: data)
-        let items = posts.compactMap(makeVideo).filter { query.acceptsSeriesTitle($0.title) }
+        let items = posts.compactMap { post -> AnimeVideo? in
+            guard Set(excludedCategories).isDisjoint(with: post.categories),
+                  Set(excludedTags).isDisjoint(with: post.tags ?? []),
+                  categories.allSatisfy(post.categories.contains),
+                  tags.isEmpty || !Set(tags).isDisjoint(with: post.tags ?? []) else { return nil }
+            return makeVideo(post, category: query.category)
+        }.filter { query.acceptsSeriesTitle($0.title) }
         let total = response.value(forHTTPHeaderField: "X-WP-Total").flatMap(Int.init) ?? items.count
         let pages = response.value(forHTTPHeaderField: "X-WP-TotalPages").flatMap(Int.init) ?? page
         return Page(items: items, total: total, next: page < pages ? page + 1 : nil)
     }
 
-    private static func makeVideo(_ post: Post) -> AnimeVideo? {
+    private static func makeVideo(_ post: Post, category: LibraryCategory) -> AnimeVideo? {
         let html = post.content.rendered
         let text = html as NSString
         let fullRange = NSRange(location: 0, length: text.length)
         let downloads = downloadPattern.matches(in: html, range: fullRange)
-        let fourK = downloads.enumerated().first { index, match in
+        let resolution: CatalogResolution = category == .mmd && !post.categories.contains(70) ? .original : .uhd
+        let dimensions = resolution == .original ? #"(?:1920\s*[x×]\s*1080|2560\s*[x×]\s*1440)"# : #"3840\s*[x×]\s*2160"#
+        let original = downloads.enumerated().first { index, match in
             let name = decodeEntities(text.substring(with: match.range(at: 2)))
             guard name.range(of: #"\.mp4\b"#, options: [.regularExpression, .caseInsensitive]) != nil else { return false }
-            if name.range(of: #"(?:^|[^0-9a-z])4k(?:[^0-9a-z]|$)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            if resolution == .uhd, name.range(of: #"(?:^|[^0-9a-z])4k(?:[^0-9a-z]|$)"#, options: [.regularExpression, .caseInsensitive]) != nil {
                 return true
             }
             let previousEnd = index > 0 ? NSMaxRange(downloads[index - 1].range) : 0
             let start = max(previousEnd, match.range.location - 350)
             let heading = decodeEntities(text.substring(with: NSRange(location: start, length: match.range.location - start)))
-            return heading.range(of: #"3840\s*[x×]\s*2160"#, options: [.regularExpression, .caseInsensitive]) != nil
+            return heading.range(of: dimensions, options: [.regularExpression, .caseInsensitive]) != nil
         }?.element
 
-        guard post.categories.contains(4), post.categories.contains(70),
-              post.link.scheme == "https", post.link.host == host,
-              let fourK, let downloadURL = URL(string: text.substring(with: fourK.range(at: 1))),
+        guard post.link.scheme == "https", post.link.host == host,
+              let original, let downloadURL = URL(string: text.substring(with: original.range(at: 1))),
               let previewURL = sourceURL(in: html, pattern: previewPattern, extensions: ["mp4"]) else { return nil }
         let title = decodeEntities(post.title.rendered).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return nil }
@@ -249,7 +307,8 @@ enum AnimeCatalog {
             .first { isMediaURL($0, extensions: imageExtensions) }
         return AnimeVideo(id: post.id, title: title, sourceURL: post.link, previewURL: previewURL,
                           downloadURL: downloadURL, thumbnailURL: thumbnail ?? poster,
-                          fallbackThumbnailURL: thumbnail == nil ? nil : poster, tags: post.tags, origin: nil)
+                          fallbackThumbnailURL: thumbnail == nil ? nil : poster, tags: post.tags, origin: nil,
+                          catalogCategory: category, catalogResolution: resolution)
     }
 
     private static func sourceURL(in html: String, pattern: NSRegularExpression, extensions: Set<String>) -> URL? {
@@ -341,25 +400,40 @@ actor AnimeSearchCache {
     }
 }
 
+struct CatalogPagePosition: Hashable, Sendable {
+    let source: AnimeSource
+    let number: Int
+
+    static let first = Self(source: .catalog, number: 1)
+
+    func following(_ next: Int?) -> Self? {
+        if let next, next > number { return Self(source: source, number: next) }
+        switch source {
+        case .catalog: return Self(source: .moeWalls, number: 1)
+        case .moeWalls: return Self(source: .myLiveWallpapers, number: 1)
+        case .myLiveWallpapers: return nil
+        }
+    }
+}
+
 @MainActor
 final class AnimeLibrary: ObservableObject {
     struct Results {
         let query: AnimeQuery
         var items: [AnimeVideo]
-        var total: Int
-        var nextPage: Int?
+        let firstPage: AnimeCatalog.Page
+        var nextPage: CatalogPagePosition?
     }
 
     @Published private(set) var results: Results?
     @Published private(set) var favorites: [AnimeVideo]
-    @Published private(set) var loadingPage: Int?
-    @Published private(set) var failedPage: Int?
+    @Published private(set) var loadingPage: CatalogPagePosition?
+    @Published private(set) var failedPage: CatalogPagePosition?
     private(set) var requestedQuery: AnimeQuery?
     private var generation = UUID()
     private let cache: AnimeSearchCache
     private let fetch: @Sendable (AnimeQuery, Int) async throws -> AnimeCatalog.Page
     var isLoading: Bool { loadingPage != nil }
-    var failed: Bool { failedPage != nil }
 
     init(cache: AnimeSearchCache = .shared,
          fetch: @escaping @Sendable (AnimeQuery, Int) async throws -> AnimeCatalog.Page = {
@@ -375,45 +449,44 @@ final class AnimeLibrary: ObservableObject {
         guard !Task.isCancelled else { return }
         generation = UUID()
         requestedQuery = query
-        await load(page: 1, query: query, debounce: debounce)
+        await load(page: .first, query: query, debounce: debounce)
     }
 
-    func loadMore(_ query: AnimeQuery) async {
-        guard !isLoading, requestedQuery == query, results?.query == query, let page = results?.nextPage else { return }
+    func loadMore(_ query: AnimeQuery, page: CatalogPagePosition) async {
+        guard !Task.isCancelled, !isLoading, requestedQuery == query, results?.query == query,
+              results?.nextPage == page else { return }
         await load(page: page, query: query)
     }
 
-    private func load(page: Int, query: AnimeQuery, debounce: Duration = .zero) async {
+    private func load(page: CatalogPagePosition, query: AnimeQuery, debounce: Duration = .zero) async {
         let request = generation
         loadingPage = page
         failedPage = nil
         defer { if generation == request { loadingPage = nil } }
         do {
-            if page == 1, results?.query != query, let cached = await cache.page(for: query) {
+            if page == .first, results?.query != query, let cached = await cache.page(for: query) {
                 try Task.checkCancellation()
                 guard generation == request else { return }
-                results = Results(query: query, items: cached.items, total: cached.total, nextPage: cached.next)
+                results = Results(query: query, items: cached.items, firstPage: cached, nextPage: page.following(cached.next))
             }
             if debounce > .zero { try await Task.sleep(for: debounce) }
             try Task.checkCancellation()
-            let result = try await fetch(query, page)
+            let sourceQuery = query.forSource(page.source)
+            let result = try await fetch(sourceQuery, page.number)
             try Task.checkCancellation()
             guard generation == request else { return }
-            if page == 1 {
-                let previous = results
-                let canKeepExtraPages = previous?.query == query && previous?.total == result.total &&
-                    previous?.items.prefix(result.items.count).map(\.id) == result.items.map(\.id) &&
-                    (previous?.items.count ?? 0) > result.items.count
-                if !canKeepExtraPages {
-                    results = Results(query: query, items: result.items, total: result.total, nextPage: result.next)
+            let next = page.following(result.next)
+            if page == .first {
+                if results?.query != query || results?.firstPage != result {
+                    results = Results(query: query, items: result.items, firstPage: result, nextPage: next)
                 }
-                await cache.store(result, for: query)
-            } else {
-                var items = results?.items ?? []
-                var seen = Set(items.map(\.id))
-                items.append(contentsOf: result.items.filter { seen.insert($0.id).inserted })
-                results = Results(query: query, items: items, total: result.total, nextPage: result.next)
+            } else if var current = results {
+                var seen = Set(current.items.map(\.id))
+                current.items.append(contentsOf: result.items.filter { seen.insert($0.id).inserted })
+                current.nextPage = next
+                results = current
             }
+            if page.number == 1 { await cache.store(result, for: sourceQuery) }
         } catch {
             if generation == request && !Task.isCancelled { failedPage = page }
         }

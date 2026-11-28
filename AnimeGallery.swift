@@ -1,215 +1,119 @@
 import SwiftUI
 
-struct AnimeGallery: View {
-    @ObservedObject var library: AnimeLibrary
-    @Binding var search: String
-    @Binding var showsFavorites: Bool
-    @Binding var scrollID: Int?
-    @Binding var source: AnimeSource
-    let onSelect: (AnimeVideo) -> Void
-
-    private let columns = [GridItem(.adaptive(minimum: 158, maximum: 280), spacing: 14, alignment: .top)]
-
-    private var query: AnimeQuery { AnimeQuery(search, source: source) }
-    private var results: AnimeLibrary.Results? {
-        guard library.results?.query == query else { return nil }
-        return library.results
-    }
-    private var searchFailed: Bool {
-        library.requestedQuery == query && library.failed && results == nil
-    }
-    private var isSearching: Bool { !showsFavorites && results == nil && !searchFailed }
-
-    private var visibleItems: [AnimeVideo] {
-        if showsFavorites {
-            let query = self.query
-            return library.favorites.filter(query.matches)
-        }
-        return library.results?.items ?? []
-    }
+struct WallpaperCard: View {
+    let item: LibraryItem
+    let applied: Bool
+    let favorite: Bool
+    let select: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            controls
-            gallery
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: BrowseQuery(query: query, favorites: showsFavorites)) {
-            guard !showsFavorites else { return }
-            let query = self.query
-            await library.open(query, debounce: search.isEmpty ? .zero : .milliseconds(280))
-        }
-    }
-
-    private var gallery: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 16) {
-                    Color.clear.frame(height: 0).id(-1)
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: 15) {
-                        if visibleItems.isEmpty && isSearching {
-                            ForEach(0..<6) { _ in placeholderCard }
-                        } else {
-                            ForEach(visibleItems) { card($0).id($0.id) }
+        Button(action: select) {
+            VStack(alignment: .leading, spacing: 0) {
+                CachedArtwork(source: item.thumbnailSource, inScrollingGrid: true)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay(alignment: .topTrailing) {
+                        HStack(spacing: 4) {
+                            if favorite { badge("heart.fill", color: .pink) }
+                            if applied { badge("display", color: .white) }
                         }
+                        .padding(6)
                     }
-                    .scrollTargetLayout()
-                    .opacity(isSearching && !visibleItems.isEmpty ? 0.55 : 1)
-                    .allowsHitTesting(!isSearching && !searchFailed)
-                    pagination.frame(height: 30)
-                }
-                .padding(.horizontal, 24).padding(.bottom, 24)
-            }
-            .scrollPosition(id: $scrollID)
-            .overlay { galleryMessage }
-            .onChange(of: library.results?.query) { previous, current in
-                if let previous, previous != current, !showsFavorites {
-                    scrollID = nil
-                    proxy.scrollTo(-1, anchor: .top)
-                }
-            }
-            .onChange(of: showsFavorites) {
-                scrollID = nil
-                proxy.scrollTo(-1, anchor: .top)
-            }
-        }
-    }
-
-    private var placeholderCard: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(.white.opacity(0.07)).aspectRatio(16 / 9, contentMode: .fit)
-            Color.clear.frame(height: 44)
-        }
-        .background(.white.opacity(0.04))
-        .clipShape(.rect(cornerRadius: 9))
-        .accessibilityHidden(true)
-    }
-
-    @ViewBuilder private var galleryMessage: some View {
-        if searchFailed {
-            ContentUnavailableView {
-                Label("暂时无法加载素材", systemImage: "exclamationmark.circle")
-            } actions: {
-                Button("重试") { Task { await library.open(query) } }
-            }
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        } else if visibleItems.isEmpty && !isSearching && (showsFavorites || results?.nextPage == nil) {
-            let title = showsFavorites && search.isEmpty ? "没有收藏的素材" : "没有匹配的 4K 素材"
-            ContentUnavailableView(title, systemImage: showsFavorites ? "heart" : "magnifyingglass")
-                .allowsHitTesting(false)
-        }
-    }
-
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("二次元 4K").font(.system(size: 26, weight: .semibold))
-                    Text(status).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(1).frame(height: 16, alignment: .topLeading)
+                    Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer()
-                Picker("二次元图库", selection: $showsFavorites) {
-                    Text("发现").tag(false)
-                    Text("收藏").tag(true)
-                }
-                .labelsHidden().pickerStyle(.segmented).fixedSize()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10).padding(.vertical, 9)
             }
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("搜索角色、番剧或风格", text: $search).textFieldStyle(.plain)
-                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .frame(width: 16, height: 16)
-                    .opacity(search.isEmpty ? 0 : 1).disabled(search.isEmpty)
-                    .accessibilityHidden(search.isEmpty).accessibilityLabel("清空搜索")
+            .background(Color.primary.opacity(0.05))
+            .clipShape(.rect(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(applied ? panelAccent.opacity(0.55) : Color.primary.opacity(0.09))
+                    .allowsHitTesting(false)
             }
-            .font(.system(size: 13)).padding(9)
-            .background(Color.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 8))
-            Picker("素材来源", selection: $source) {
-                ForEach(AnimeSource.allCases) { item in Text(item.rawValue).tag(item) }
-            }
-            .pickerStyle(.menu).controlSize(.small).fixedSize()
-            .onChange(of: source) { showsFavorites = false }
+            .contentShape(.rect(cornerRadius: 9))
         }
-        .padding(.horizontal, 24).padding(.vertical, 16)
+        .buttonStyle(SurfaceButtonStyle(radius: 9))
+        .help("预览 · \(item.title)")
+        .accessibilityValue(applied ? "桌面正在使用" : "")
     }
 
-    private var status: String {
-        if showsFavorites { return "\(visibleItems.count) 个收藏" }
-        if searchFailed { return "搜索失败" }
-        if isSearching { return search.isEmpty ? "正在载入图库…" : "正在搜索…" }
-        guard let results else { return "" }
-        if library.requestedQuery == query {
-            if library.loadingPage == 1 { return "\(results.items.count) 个素材 · 后台更新中…" }
-            if library.failedPage == 1 { return "\(results.items.count) 个素材 · 更新失败" }
-        }
-        return results.nextPage != nil && results.total > results.items.count
-            ? "已载入 \(results.items.count) · 来源目录 \(results.total)"
-            : "\(results.items.count) 个素材"
-    }
-
-    private func card(_ item: AnimeVideo) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { onSelect(item) } label: {
-                VStack(alignment: .leading, spacing: 0) {
-                    CachedArtwork(source: LibraryItem.anime(item).thumbnailSource)
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                    Text(item.title).font(.system(size: 12, weight: .medium))
-                        .lineLimit(2, reservesSpace: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 9).padding(.vertical, 8)
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .help("预览 · \(item.title)")
-        }
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
-        .clipShape(.rect(cornerRadius: 9))
-        .overlay(alignment: .topTrailing) {
-            AnimeFavoriteButton(selected: library.isFavorite(item)) { library.toggleFavorite(item) }
-                .padding(6)
-        }
-        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(0.09)).allowsHitTesting(false) }
-    }
-
-
-    @ViewBuilder private var pagination: some View {
-        if !showsFavorites && results?.nextPage != nil {
-            if library.loadingPage == results?.nextPage && library.requestedQuery == query {
-                ProgressView().controlSize(.small).accessibilityLabel("正在载入更多素材")
-            } else {
-                Button(library.failedPage == results?.nextPage && library.requestedQuery == query ? "重试加载更多" : "加载更多") {
-                    Task { await library.loadMore(query) }
-                }
-                .disabled(library.isLoading && library.requestedQuery == query)
-                .controlSize(.large)
-            }
-        }
-    }
-
-    private struct BrowseQuery: Equatable {
-        let query: AnimeQuery
-        let favorites: Bool
+    private func badge(_ icon: String, color: Color) -> some View {
+        Image(systemName: icon).font(.caption.weight(.semibold)).foregroundStyle(color)
+            .frame(width: 23, height: 23).background(.black.opacity(0.68), in: Circle())
+            .accessibilityHidden(true)
     }
 }
 
-struct AnimeFavoriteButton: View {
-    let selected: Bool
-    let action: () -> Void
+struct CatalogPageFooter: View {
+    @ObservedObject var library: AnimeLibrary
+    let query: AnimeQuery
+    let page: CatalogPagePosition
+
+    @State private var nearEnd = false
+    @State private var request: Task<Void, Never>?
+
+    private var ready: Bool {
+        nearEnd && library.requestedQuery == query && library.results?.nextPage == page && !library.isLoading && library.failedPage == nil
+    }
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: selected ? "heart.fill" : "heart")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(selected ? Color.pink : Color.white)
-                .frame(width: 29, height: 29)
-                .background(Color.black.opacity(0.68), in: Circle())
-                .contentShape(Circle())
+        ZStack {
+            Color.clear
+            if library.requestedQuery == query {
+                if library.failedPage == page {
+                    Text("加载失败，可在右上角重试").font(.caption).foregroundStyle(.secondary)
+                } else if nearEnd && library.loadingPage == page && library.results?.items.isEmpty == false {
+                    CatalogLoadingWave()
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(selected ? "取消收藏" : "收藏素材")
-        .help(selected ? "取消收藏" : "收藏素材")
+        .frame(maxWidth: .infinity).frame(height: 30)
+        .onGeometryChange(for: Bool.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+            let prefetchArea = viewport.insetBy(dx: 0, dy: -min(720, viewport.height))
+            return prefetchArea.intersects(CGRect(origin: .zero, size: proxy.size))
+        } action: { nearEnd = $0 }
+        .onChange(of: ready, initial: true) { _, ready in
+            if ready { load() }
+        }
+        .onDisappear { request?.cancel() }
+    }
+
+    private func load() {
+        request?.cancel()
+        request = Task { await library.loadMore(query, page: page) }
+    }
+}
+
+struct CatalogLoadingWave: View {
+    var caption: String? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { tick in
+                let phase = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) * 2 * .pi / 1.2
+                HStack(spacing: 3) {
+                    ForEach(0..<5) { index in
+                        let wave = reduceMotion ? 0.5 : (1 + cos(phase - Double(index) * 0.75)) / 2
+                        Capsule()
+                            .fill(LinearGradient(colors: [panelAccent.opacity(0.55), panelAccent], startPoint: .top, endPoint: .bottom))
+                            .frame(width: 3, height: 4 + 12 * wave)
+                            .opacity(0.45 + 0.55 * wave)
+                    }
+                }
+                .frame(height: 18)
+            }
+            if let caption {
+                Text(caption).font(.callout.weight(.medium))
+            } else if reduceMotion {
+                Text("正在加载…").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(caption ?? "正在加载更多素材")
+        .allowsHitTesting(false)
     }
 }

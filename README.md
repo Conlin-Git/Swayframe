@@ -5,20 +5,21 @@
 ## 素材
 
 - 可一次选中多个 MP4、MOV 或 M4V 导入，素材库保存文件位置。「本地」也会列出应用已下载的视频。
-- 12 段在线素材来自 [ESA/Hubble](https://esahubble.org/public/copyright/) 和 [欧洲南方天文台（ESO）](https://www.eso.org/public/copyright/)，预览页保留原始署名。点击「下载 4K 并应用」时保存 3840×2160 MP4 供离线播放。
-- 「二次元 4K」按需读取 [LiveWallpapers4Free](https://livewallpapers4free.com/about/) 的公开目录。支持网格、搜索、分页和本地收藏。应用从原站获取缩略图和视频，播放壁纸前核验视频分辨率为 3840×2160。二次元视频供个人设置桌面使用。
-- 「热门番剧」默认显示 15 部，展开可查找 130 部番剧。使用中文、英文或常用别名搜索时，先显示已有缓存，再在后台刷新。实际 4K 素材随来源更新。
-- 「素材来源」可在 [LiveWallpapers4Free](https://livewallpapers4free.com/)、[MoeWalls](https://moewalls.com/) 和 [MyLiveWallpapers](https://mylivewallpapers.com/) 间切换。三个来源使用同一套卡片、搜索缓存和素材详情。部分下载由来源站点提供，详情页可打开原始链接。
+- 12 段在线素材来自 [ESA/Hubble](https://esahubble.org/public/copyright/) 和 [欧洲南方天文台（ESO）](https://www.eso.org/public/copyright/)，预览页保留原始署名。点击「下载」或「设为壁纸」可保存 3840×2160 MP4，并在「本地」找到已保存的视频。
+- 「二次元」按需读取 [LiveWallpapers4Free](https://livewallpapers4free.com/about/) 的公开目录。支持网格、搜索、分页和本地收藏。应用从原站获取缩略图和视频，播放壁纸前核验视频分辨率为 3840×2160。二次元视频供个人设置桌面使用。
+- 顶部的「分类」横向排列本地、天文素材和 24 个 [Wallpaper Engine 创意工坊](https://steamcommunity.com/workshop/browse/?appid=431960) 题材，点击「更多」可搜索和选择完整分类。各题材支持搜索、分页、预览与下载，MMD 也支持非 4K 原片，下载后显示文件的实际分辨率。
+- 「热门番剧」展示当前宽度放得下的快捷选项，点击「更多」可搜索或翻页选择番剧。使用中文、英文或常用别名搜索时，先显示已有缓存，再在后台刷新。实际 4K 素材随来源更新。
+- 在线题材按 [LiveWallpapers4Free](https://livewallpapers4free.com/)、[MoeWalls](https://moewalls.com/)、[MyLiveWallpapers](https://mylivewallpapers.com/) 的顺序续载。接近列表底部时预取下一页，每个来源读完后自动衔接下一个。三个来源使用同一套卡片、搜索缓存和素材详情。部分下载由来源站点提供，详情页可打开原始链接。
 
 素材详情显示原片和主屏的像素尺寸。桌面默认完整显示，也可选填满屏幕或原始像素。原始像素模式以屏幕像素为单位居中显示，较小的视频可以 1:1 播放。
 
-素材列表和详情共用缩略图缓存。选中素材先看静态缩略图，点击「播放视频」才加载视频预览。「下载 → 下载任务」显示进度和结果。「下载 → 已下载」可以查找、定位或将下载的壁纸移到废纸篓。
+素材列表和详情共用缩略图缓存。点击「播放视频」或「全屏预览」时会优先读取缓存中的预览视频。「下载 → 下载任务」显示进度和结果。「下载 → 已下载」可以查找、定位或将下载的壁纸移到废纸篓。
 
 可通过 Dock 右键或 ⌘Q 退出应用界面，已应用的动态壁纸会继续播放。点击「恢复系统壁纸」或卸载 Swayframe 可停止动态壁纸。正在桌面使用的文件需先切换壁纸或还原后再移除。
 
 ## 设置
 
-在主窗口右上角或菜单栏打开「设置」。可配置登录时启动，并在「存储」选择之后下载的壁纸保存目录，默认为 ~/Downloads/Swayframe。原有下载仍可从原目录使用。打开「设置 → 关于」即可检查 GitHub 上的最新正式 Release，发现新版时可下载 DMG。
+在主窗口右上角或菜单栏打开「设置」。「通用 → 开机自启动」可让 Swayframe 在登录 macOS 后启动。「存储」可以修改壁纸下载目录（默认为 ~/Downloads/Swayframe），也可以清除预览视频和缩略图缓存。打开「设置 → 关于」即可检查 GitHub 上的最新正式 Release，发现新版时可下载 DMG。
 
 ## 构建与发布
 

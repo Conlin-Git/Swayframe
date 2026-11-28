@@ -1,6 +1,38 @@
 import Foundation
 import WebKit
 
+// The external sites accept text searches for genres and dedicated archive requests for anime.
+private extension LibraryCategory {
+    var externalSearchTerm: String {
+        switch self {
+        case .abstract: "abstract"
+        case .animals: "animal"
+        case .cartoon: "cartoon"
+        case .cgi: "3D"
+        case .cyberpunk: "cyberpunk"
+        case .fantasy: "fantasy"
+        case .game: "game"
+        case .girls: "girl"
+        case .guys: "boy"
+        case .landscape: "landscape"
+        case .medieval: "medieval"
+        case .memes: "meme"
+        case .mmd: "MMD"
+        case .music: "music"
+        case .nature: "nature"
+        case .pixelArt: "pixel art"
+        case .relaxing: "relaxing"
+        case .retro: "retro"
+        case .sciFi: "sci-fi"
+        case .sports: "sport"
+        case .technology: "technology"
+        case .television: "TV"
+        case .vehicle: "car"
+        case .local, .anime, .orbit, .deepSpace, .nightSky, .unspecified: ""
+        }
+    }
+}
+
 enum AnimeSource: String, Codable, CaseIterable, Identifiable, Sendable {
     case catalog = "LiveWallpapers4Free"
     case moeWalls = "MoeWalls"
@@ -34,11 +66,12 @@ enum AnimeSource: String, Codable, CaseIterable, Identifiable, Sendable {
         address.scheme = "https"
         address.host = host
         let suffix = number == 1 ? "" : "page/\(number)/"
-        if query.sourceText.isEmpty {
+        let search = [query.category.externalSearchTerm, query.sourceText].filter { !$0.isEmpty }.joined(separator: " ")
+        if search.isEmpty {
             address.path = "/category/anime/" + suffix
         } else {
             address.path = "/" + suffix
-            address.queryItems = [URLQueryItem(name: "s", value: query.sourceText)]
+            address.queryItems = [URLQueryItem(name: "s", value: search)]
         }
         return address.url!
     }
@@ -73,7 +106,7 @@ enum ExternalAnimeCatalog {
         let source = query.source
         let url = source.page(for: query, number: page)
         let browser = open(url)
-        let result: ListPage = try await read(browser, script: listingScript(source), source: source)
+        let result: ListPage = try await read(browser, script: listingScript(source, animeOnly: query.category == .anime), source: source)
         let items: [AnimeVideo] = result.items.compactMap { item in
             let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard (1..<100_000_000).contains(item.id), !title.isEmpty,
@@ -81,7 +114,7 @@ enum ExternalAnimeCatalog {
             let image = item.image.flatMap { URL(string: $0) }.flatMap { source.contains($0) ? $0 : nil }
             return AnimeVideo(id: source.idOffset + item.id, title: title, sourceURL: link,
                               previewURL: nil, downloadURL: nil, thumbnailURL: image, fallbackThumbnailURL: nil,
-                              tags: nil, origin: source)
+                              tags: nil, origin: source, catalogCategory: query.category)
         }
         return AnimeCatalog.Page(items: items, total: items.count, next: result.hasNext ? page + 1 : nil)
     }
@@ -104,7 +137,7 @@ enum ExternalAnimeCatalog {
         return ExternalMedia(preview: preview, download: original, headers: headers)
     }
 
-    static func cachedWebM(for video: AnimeVideo, in cache: URL) async throws -> URL? {
+    static func cachedWebM(for video: AnimeVideo, in cache: URL, session: URLSession = .shared) async throws -> URL? {
         let path = video.cachedWallpaper(in: cache, preview: true).url
             .deletingPathExtension().appendingPathExtension("webm")
         let manager = FileManager.default
@@ -113,7 +146,7 @@ enum ExternalAnimeCatalog {
         guard media.preview.pathExtension.lowercased() == "webm" else { return nil }
         var request = URLRequest(url: media.preview, timeoutInterval: 20)
         for (name, value) in media.headers { request.setValue(value, forHTTPHeaderField: name) }
-        let (temp, response) = try await URLSession.shared.download(for: request)
+        let (temp, response) = try await session.download(for: request)
         defer { try? manager.removeItem(at: temp) }
         try Task.checkCancellation()
         guard (response as? HTTPURLResponse)?.statusCode == 200, video.source.contains(response.url),
@@ -145,14 +178,14 @@ enum ExternalAnimeCatalog {
         throw URLError(.cannotParseResponse)
     }
 
-    private static func listingScript(_ source: AnimeSource) -> String {
+    private static func listingScript(_ source: AnimeSource, animeOnly: Bool) -> String {
+        let categoryFilter = animeOnly ? "e.classList.contains('category-anime') && " : ""
         if source == .moeWalls {
             return #"""
             (() => {
               const entries = [...document.querySelectorAll('article.entry-tpl-grid.post')];
               if (!entries.length && !document.querySelector('body.search-no-results')) return null;
-              const items = entries.filter(e => e.classList.contains('category-anime') &&
-                                                 e.classList.contains('resolutions-3840x2160'))
+              const items = entries.filter(e => \#(categoryFilter)e.classList.contains('resolutions-3840x2160'))
                 .map(e => {
                   const a = e.querySelector('.entry-title a');
                   const img = e.querySelector('.entry-featured-media img');
@@ -169,8 +202,7 @@ enum ExternalAnimeCatalog {
         (() => {
           const entries = [...document.querySelectorAll('a.post[id^="post-"]')];
           if (!entries.length && !document.querySelector('body.search-no-results, .no-results')) return null;
-          const items = entries.filter(e => e.classList.contains('category-anime') &&
-                                             e.classList.contains('category-4k-3840x2160'))
+          const items = entries.filter(e => \#(categoryFilter)e.classList.contains('category-4k-3840x2160'))
             .map(e => {
               const image = (e.style.backgroundImage || '').match(/^url\(["']?(.*?)["']?\)$/)?.[1];
               return { id: Number(e.id.slice(5)), title: e.querySelector('.archive-post-title')?.textContent?.trim() || "",

@@ -30,10 +30,11 @@ rm -r "$iconset"
 
 xcrun swiftc -swift-version 6 -warnings-as-errors -O -parse-as-library \
   -target "$arch-apple-macos14.0" -module-cache-path "$build/swift-cache" \
-  "$root/Main.swift" "$root/Wallpaper.swift" "$root/Library.swift" "$root/ReleaseUpdater.swift" \
+  "$root/Main.swift" "$root/Wallpaper.swift" "$root/Library.swift" "$root/InterfaceStyle.swift" "$root/SlimScrollView.swift" "$root/ReleaseUpdater.swift" \
   "$root/AnimeCatalog.swift" "$root/AnimeSeriesDirectory.swift" "$root/AnimeGallery.swift" \
   "$root/ThumbnailCache.swift" "$root/AuxiliaryViews.swift" "$root/SettingsView.swift" "$root/ExternalAnimeCatalog.swift" \
   "$root/DesktopSurface.swift" "$root/WallpaperSession.swift" "$root/DownloadedWallpapers.swift" "$root/VideoArchive.swift" \
+  "$root/VideoPreviewCache.swift" "$root/PreviewStorageUsage.swift" \
   -o "$staged_app/Contents/MacOS/$executable"
 
 xcrun swiftc -swift-version 6 -warnings-as-errors -O -parse-as-library \

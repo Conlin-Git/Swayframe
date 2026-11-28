@@ -17,7 +17,7 @@ struct Wallpaper: Equatable {
         return asset
     }
 
-    func download(from remote: URL, require4K: Bool, session: URLSession,
+    func download(from remote: URL, expectedSize: CGSize?, session: URLSession,
                   progress: (@Sendable (TransferProgress) -> Void)? = nil,
                   headers: [String: String] = [:], acceptedHost: String? = nil) async throws -> Wallpaper {
         let fileManager = FileManager.default
@@ -53,9 +53,9 @@ struct Wallpaper: Equatable {
             try fileManager.moveItem(at: temporary, to: staging)
         }
         let asset = try await Wallpaper(title: title, url: staging).playableAsset()
-        if require4K {
+        if let expectedSize {
             let size = try await asset.displayVideoSize()
-            guard size == CGSize(width: 3840, height: 2160) else { throw WallpaperError.sourceUnavailable }
+            guard size == expectedSize else { throw WallpaperError.sourceUnavailable }
         }
         try Task.checkCancellation()
 
@@ -76,7 +76,7 @@ enum WallpaperError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unplayable: "macOS 无法播放这个视频。请选一个有效的 MP4、MOV 或 M4V 文件。"
-        case .sourceUnavailable: "来源未提供可播放的 4K 文件。可以稍后重试。"
+        case .sourceUnavailable: "来源未提供符合要求的可播放原片。可以稍后重试。"
         case .downloadFailed: "下载未完成。请检查网络后重试。"
         }
     }
@@ -94,19 +94,88 @@ extension AVURLAsset {
     }
 }
 
-enum LibraryCategory: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case anime = "二次元 4K"
+enum LibraryCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     case local = "本地"
+    case anime = "二次元"
     case orbit = "地球轨道"
     case deepSpace = "深空"
     case nightSky = "星空延时"
+    case animals = "动物"
+    case landscape = "风景"
+    case cyberpunk = "赛博朋克"
+    case fantasy = "奇幻"
+
+    case abstract = "抽象"
+    case cartoon = "卡通"
+    case cgi = "CGI"
+    case game = "游戏"
+    case girls = "女性角色"
+    case guys = "男性角色"
+    case medieval = "中世纪"
+    case memes = "梗图"
+    case mmd = "MMD"
+    case music = "音乐"
+    case nature = "自然"
+    case pixelArt = "像素艺术"
+    case relaxing = "放松"
+    case retro = "复古"
+    case sciFi = "科幻"
+    case sports = "运动"
+    case technology = "科技"
+    case television = "电视"
+    case vehicle = "载具"
+    case unspecified = "未指定"
+
+    // Genre order from the Wallpaper Engine workshop.
+    static let genres: [Self] = [
+        .abstract, .animals, .anime, .cartoon, .cgi, .cyberpunk, .fantasy, .game, .girls,
+        .guys, .landscape, .medieval, .memes, .mmd, .music, .nature, .pixelArt, .relaxing,
+        .retro, .sciFi, .sports, .technology, .television, .vehicle
+    ]
+
+    // WordPress category and tag IDs from the public wallpaper catalog.
+    enum CatalogTerm {
+        case category(Int)
+        case tags([Int])
+        case unclassified
+    }
+
+    var catalogTerm: CatalogTerm? {
+        switch self {
+        case .abstract: .category(3)
+        case .animals: .category(11)
+        case .anime: .category(4)
+        case .cartoon: .tags([2438, 2030])
+        case .cgi: .category(7)
+        case .cyberpunk: .tags([705])
+        case .fantasy: .category(9)
+        case .game: .category(1)
+        case .girls: .tags([697, 415, 372, 4144])
+        case .guys: .tags([1237, 1310])
+        case .landscape: .tags([1191, 3171])
+        case .medieval: .tags([1938, 325])
+        case .memes: .tags([2849])
+        case .mmd: .tags([1846])
+        case .music: .tags([498])
+        case .nature: .category(5)
+        case .pixelArt: .tags([6562, 752])
+        case .relaxing: .tags([615])
+        case .retro: .tags([2275, 4015])
+        case .sciFi: .category(8)
+        case .sports: .tags([3675, 584])
+        case .technology: .category(10)
+        case .television: .tags([3322])
+        case .vehicle: .category(14)
+        case .unspecified: .unclassified
+        case .local, .orbit, .deepSpace, .nightSky: nil
+        }
+    }
 
     var id: Self { self }
 }
 
 struct OnlineVideo: Equatable {
-    enum Provider: String {
+    enum Provider: String, CaseIterable {
         case hubble = "ESA/Hubble"
         case eso = "ESO"
 
@@ -173,7 +242,7 @@ struct OnlineVideo: Equatable {
     func localWallpaper(cache: URL, session: URLSession, preview: Bool = false,
                         progress: (@Sendable (TransferProgress) -> Void)? = nil) async throws -> Wallpaper {
         let wallpaper = cachedWallpaper(in: cache, preview: preview)
-        return try await wallpaper.download(from: videoURL(preview: preview), require4K: !preview, session: session, progress: progress)
+        return try await wallpaper.download(from: videoURL(preview: preview), expectedSize: preview ? nil : CGSize(width: 3840, height: 2160), session: session, progress: progress)
     }
 }
 
@@ -185,9 +254,11 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     private var libraryWindow: NSWindow?
     private var downloadsWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    @Published private var fullScreenPreviewWindow: FullScreenPreviewWindow?
     private var request: Task<Void, Never>?
     private let defaults: UserDefaults
     private let agent: WallpaperAgentController
+    private let downloadSession: URLSession
     @Published private(set) var currentWallpaper: Wallpaper?
     @Published private(set) var loadingTitle: String?
     @Published private(set) var activeDownloadID: UUID?
@@ -195,7 +266,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     @Published private(set) var libraryIsVisible = false
     @Published private(set) var imports: [Wallpaper] = []
     @Published private(set) var downloadedVideos: [Wallpaper] = []
-    @Published var category: LibraryCategory = .all
+    @Published var category: LibraryCategory = .local
     @Published var searchText = ""
     @Published private(set) var screenPixelSize = CGSize.zero
     @Published var framing: WallpaperFraming = .fit {
@@ -209,30 +280,29 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     @Published var playbackError: String?
     @Published private(set) var downloadDirectory: URL
     @Published private(set) var downloadRevision = 0
+    @Published private(set) var previewCacheRevision = 0
+    @Published private(set) var isClearingPreviewCache = false
     private var previousDownloadDirectories: [URL]
     let updater = ReleaseUpdater()
     let downloads = DownloadCenter()
 
-    let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("local.codex.desktopwallpaper/ESA-Hubble", isDirectory: true)
+    let previewCache: VideoPreviewCache
     static let defaultDownloadDirectory = URL.downloadsDirectory.appendingPathComponent("Swayframe", isDirectory: true)
 
     var canRestoreSystemWallpaper: Bool { currentWallpaper != nil || loadingTitle != nil }
+    var isFullScreenPreviewOpen: Bool { fullScreenPreviewWindow != nil }
     var visibleItems: [LibraryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let items = (imports + downloadedVideos).map(LibraryItem.local) + OnlineVideo.collection.map(LibraryItem.online)
         return items.filter { $0.matches(category: category, query: query) }
     }
 
-    var visibleSelection: LibraryItem? {
-        let items = visibleItems
-        if let previewSelection, let selected = items.first(where: { $0.id == previewSelection.id }) { return selected }
-        return items.first
-    }
-
-    init(defaults: UserDefaults = .standard, agent: WallpaperAgentController = WallpaperAgentController()) {
+    init(defaults: UserDefaults = .standard, agent: WallpaperAgentController = WallpaperAgentController(),
+         previewCache: VideoPreviewCache = .shared, downloadSession: URLSession = .shared) {
         self.defaults = defaults
         self.agent = agent
+        self.previewCache = previewCache
+        self.downloadSession = downloadSession
         downloadDirectory = defaults.string(forKey: "downloadDirectory").map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? Self.defaultDownloadDirectory
         previousDownloadDirectories = (defaults.stringArray(forKey: "previousDownloadDirectories") ?? [])
@@ -263,12 +333,23 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         statusItem = item
 
         let windows = NotificationCenter.default
+        windows.addObserver(self, selector: #selector(configureSheetPointers), name: NSWindow.didBecomeKeyNotification, object: nil)
         windows.addObserver(self, selector: #selector(refreshScreenSize), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         showLibrary()
     }
 
+    @objc private func configureSheetPointers(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.sheetParent != nil,
+              !(window is NSSavePanel), let content = window.contentView else { return }
+        ControlCursorView.install(in: content)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         cancelRequest()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        fullScreenPreviewWindow?.close()
     }
 
     private func installMainMenu() {
@@ -358,8 +439,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
                               backing: .buffered, defer: false)
         window.title = title
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(red: 0.073, green: 0.082, blue: 0.106, alpha: 1)
+        window.backgroundColor = .libraryBackground
         window.contentViewController = NSHostingController(rootView: content)
         window.setContentSize(CGSize(width: width, height: height))
         window.center()
@@ -377,8 +457,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
             window.isMovableByWindowBackground = true
             window.isReleasedWhenClosed = false
             window.minSize = NSSize(width: 800, height: 555)
-            window.appearance = NSAppearance(named: .darkAqua)
-            window.backgroundColor = NSColor(red: 0.073, green: 0.082, blue: 0.106, alpha: 1)
+            window.backgroundColor = .libraryBackground
             window.contentViewController = NSHostingController(rootView: LibraryView(app: self))
             let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1100, height: 720)
             window.setContentSize(NSSize(width: min(1060, visible.width - 32), height: min(690, visible.height - 40)))
@@ -393,7 +472,37 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         }
     }
 
-    func windowWillClose(_ notification: Notification) { libraryIsVisible = false }
+    func showFullScreenPreview(_ item: LibraryItem) {
+        guard fullScreenPreviewWindow == nil, let screen = libraryWindow?.screen ?? NSScreen.main else { return }
+        let window = FullScreenPreviewWindow(contentRect: screen.frame, styleMask: .borderless,
+                                             backing: .buffered, defer: false)
+        window.title = "全屏预览 · \(item.title)"
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = .black
+        window.hasShadow = false
+        window.hidesOnDeactivate = true
+        window.isExcludedFromWindowsMenu = true
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 1)
+        window.delegate = self
+        let view = FullScreenMaterialPreview(item: item, app: self) { [weak window] in window?.close() }
+        window.contentViewController = NSHostingController(rootView: view)
+        window.setFrame(screen.frame, display: false)
+        fullScreenPreviewWindow = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === fullScreenPreviewWindow {
+            fullScreenPreviewWindow = nil
+            window.contentView = nil
+            if NSApp.isActive, libraryIsVisible { libraryWindow?.makeKey() }
+        } else if window === libraryWindow {
+            libraryIsVisible = false
+            fullScreenPreviewWindow?.close()
+        }
+    }
     func windowDidMiniaturize(_ notification: Notification) { libraryIsVisible = false }
     func windowDidDeminiaturize(_ notification: Notification) { libraryIsVisible = true }
 
@@ -403,15 +512,25 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func apply(_ item: LibraryItem) {
+        requestWallpaper(item, applyToDesktop: true)
+    }
+
+    func download(_ item: LibraryItem) {
+        requestWallpaper(item, applyToDesktop: false)
+    }
+
+    private func requestWallpaper(_ item: LibraryItem, applyToDesktop: Bool) {
         let directory = downloadDirectory
+        let session = downloadSession
         let cached = existingDownload(of: item)
         let needsDownload = cached == nil && item.cachedOriginal(in: directory) != nil
-        load(item.title, trackDownload: needsDownload) { progress in
+        guard applyToDesktop || needsDownload else { return }
+        load(item.title, trackDownload: needsDownload, applyToDesktop: applyToDesktop) { progress in
             if let cached { return cached }
             switch item {
             case let .local(wallpaper): return wallpaper
-            case let .online(video): return try await video.localWallpaper(cache: directory, session: .shared, progress: progress)
-            case let .anime(video): return try await video.localWallpaper(cache: directory, session: .shared, progress: progress)
+            case let .online(video): return try await video.localWallpaper(cache: directory, session: session, progress: progress)
+            case let .anime(video): return try await video.localWallpaper(cache: directory, session: session, progress: progress)
             }
         }
     }
@@ -425,7 +544,33 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         return nil
     }
 
-    private var downloadRoots: [URL] { [downloadDirectory] + previousDownloadDirectories + [cache, Self.defaultDownloadDirectory] }
+    private var downloadRoots: [URL] {
+        [downloadDirectory] + previousDownloadDirectories + [VideoPreviewCache.legacyRoot, Self.defaultDownloadDirectory]
+    }
+
+    private var protectedPreviewPaths: Set<String> {
+        let files = imports.map(\.url) + [agent.current?.file ?? currentWallpaper?.url].compactMap { $0 }
+        return Set(files.map { $0.standardizedFileURL.path })
+    }
+
+    func previewStorageUsage() async throws -> PreviewStorageUsage {
+        let protected = protectedPreviewPaths
+        let helper = agent.current == nil ? nil : agent.helper
+        async let previews = previewCache.diskUsage(protecting: protected)
+        async let thumbnails = ThumbnailCache.shared.diskUsage()
+        let memory = Task.detached { PreviewStorageUsage.applicationMemory(helper: helper) }
+        return try await PreviewStorageUsage(cacheBytes: previews + thumbnails, memoryBytes: memory.value)
+    }
+
+    func clearPreviewCache() async throws -> PreviewStorageUsage {
+        guard !isClearingPreviewCache else { return try await previewStorageUsage() }
+        isClearingPreviewCache = true
+        previewCacheRevision += 1
+        defer { isClearingPreviewCache = false }
+        try await previewCache.clear(protecting: protectedPreviewPaths)
+        try await ThumbnailCache.shared.clear()
+        return try await previewStorageUsage()
+    }
 
     func downloadedWallpapers() async -> [DownloadedWallpaper] {
         let roots = downloadRoots
@@ -505,7 +650,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         previewSelection = .local(first)
     }
 
-    private func load(_ title: String, trackDownload: Bool,
+    private func load(_ title: String, trackDownload: Bool, applyToDesktop: Bool,
                       resolve: @escaping ((@Sendable (TransferProgress) -> Void)?) async throws -> Wallpaper) {
         cancelRequest()
         loadingTitle = title
@@ -521,19 +666,23 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         request = Task { [weak self] in
             do {
                 let wallpaper = try await resolve(progress)
-                let asset = try await wallpaper.playableAsset()
-                let size = try await asset.displayVideoSize()
                 try Task.checkCancellation()
                 guard let self else { return }
-                try self.agent.apply(file: wallpaper.url, title: wallpaper.title, size: size, framing: self.framing)
-                self.currentWallpaper = wallpaper
-                self.isPaused = false
+                if applyToDesktop {
+                    let asset = try await wallpaper.playableAsset()
+                    let size = try await asset.displayVideoSize()
+                    try Task.checkCancellation()
+                    try self.agent.apply(file: wallpaper.url, title: wallpaper.title, size: size, framing: self.framing)
+                    self.currentWallpaper = wallpaper
+                    self.isPaused = false
+                }
                 let bytes = (try? wallpaper.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
                 self.endRequest(.completed, finalBytes: bytes, file: wallpaper.url)
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.endRequest(.failed(error.localizedDescription))
-                self?.playbackError = "无法应用「\(title)」\n\(error.localizedDescription)"
+                let action = applyToDesktop ? "应用" : "下载"
+                self?.playbackError = "无法\(action)「\(title)」\n\(error.localizedDescription)"
             }
         }
     }
@@ -557,6 +706,9 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         guard let screen = NSScreen.screens.first else { return }
         screenPixelSize = CGSize(width: screen.frame.width * screen.backingScaleFactor,
                                  height: screen.frame.height * screen.backingScaleFactor)
+        if let preview = fullScreenPreviewWindow {
+            preview.setFrame((preview.screen ?? libraryWindow?.screen ?? screen).frame, display: true)
+        }
     }
 
     @objc func togglePause() {
@@ -582,4 +734,16 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+}
+
+private final class FullScreenPreviewWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53 {
+            close()
+            return
+        }
+        super.sendEvent(event)
+    }
 }

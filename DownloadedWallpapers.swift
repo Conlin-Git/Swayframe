@@ -20,7 +20,7 @@ struct DownloadedWallpaper: Identifiable, Sendable {
 
         func add(_ file: URL, title: String, source: String, animeID: Int? = nil) {
             let file = file.standardizedFileURL
-            guard found[file.path] == nil, !imports.contains(file.path),
+            guard found[file.path] == nil, !imports.contains(file.path), !file.lastPathComponent.hasPrefix("preview-"),
                   let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
                   values.isSymbolicLink != true, let bytes = values.fileSize, bytes > 0 else { return }
             found[file.path] = Self(file: file, title: title, source: source, size: Int64(bytes),
@@ -37,10 +37,12 @@ struct DownloadedWallpaper: Identifiable, Sendable {
             for video in OnlineVideo.collection {
                 add(root.appendingPathComponent(video.filename), title: video.title, source: video.provider.rawValue)
             }
-            for file in files(in: root.appendingPathComponent("anime", isDirectory: true)) {
-                let name = file.deletingPathExtension().lastPathComponent
-                guard file.pathExtension.lowercased() == "mp4", let id = Int(name), id > 0, String(id) == name else { continue }
-                add(file, title: "二次元素材 #\(id)", source: AnimeSource.catalog.rawValue, animeID: id)
+            for folder in ["anime", AnimeVideo.originalQualityFolder] {
+                for file in files(in: root.appendingPathComponent(folder, isDirectory: true)) {
+                    let name = file.deletingPathExtension().lastPathComponent
+                    guard file.pathExtension.lowercased() == "mp4", let id = Int(name), id > 0, String(id) == name else { continue }
+                    add(file, title: "在线素材 #\(id)", source: AnimeSource.catalog.rawValue, animeID: id)
+                }
             }
             for source in [AnimeSource.moeWalls, .myLiveWallpapers] {
                 for file in files(in: root.appendingPathComponent(source.rawValue, isDirectory: true))
@@ -83,7 +85,7 @@ struct DownloadedWallpapersView: View {
                                        systemImage: entries.isEmpty ? "tray" : "magnifyingglass")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
+                SlimScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(visibleEntries) { item in
                             row(item)
@@ -134,10 +136,12 @@ struct DownloadedWallpapersView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading).help(item.file.path)
             Button { NSWorkspace.shared.activateFileViewerSelecting([item.file]) } label: {
-                Image(systemName: "folder")
+                Image(systemName: "folder").frame(width: 24, height: 26)
             }
+            .actionPointer()
             .help("在 Finder 中显示").accessibilityLabel("在 Finder 中显示")
-            Button(role: .destructive) { selectedForTrash = item } label: { Image(systemName: "trash") }
+            Button(role: .destructive) { selectedForTrash = item } label: { Image(systemName: "trash").frame(width: 24, height: 26) }
+                .actionPointer()
                 .disabled(inUse)
                 .help(inUse ? "请先恢复系统壁纸或切换到其他素材" : "移到废纸篓")
                 .accessibilityLabel("移到废纸篓")
