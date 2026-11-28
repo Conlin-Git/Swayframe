@@ -4,11 +4,11 @@
 
 ## 素材
 
-- 支持导入本地 MP4、MOV 和 M4V，素材库保存文件位置。
+- 可一次选中多个 MP4、MOV 或 M4V 导入，素材库保存文件位置。「本地」也会列出应用已下载的视频。
 - 12 段在线素材来自 [ESA/Hubble](https://esahubble.org/public/copyright/) 和 [欧洲南方天文台（ESO）](https://www.eso.org/public/copyright/)，预览页保留原始署名。点击「下载 4K 并应用」时保存 3840×2160 MP4 供离线播放。
 - 「二次元 4K」按需读取 [LiveWallpapers4Free](https://livewallpapers4free.com/about/) 的公开目录。支持网格、搜索、分页和本地收藏。应用从原站获取缩略图和视频，播放壁纸前核验视频分辨率为 3840×2160。二次元视频供个人设置桌面使用。
 - 「热门番剧」默认显示 15 部，展开可查找 130 部番剧。使用中文、英文或常用别名搜索时，先显示已有缓存，再在后台刷新。实际 4K 素材随来源更新。
-- 通过「素材来源」可以在应用内浏览 [MoeWalls](https://moewalls.com/) 和 [MyLiveWallpapers](https://mylivewallpapers.com/)。网页预览、可下载格式和访问验证由各来源提供。
+- 「素材来源」可在 [LiveWallpapers4Free](https://livewallpapers4free.com/)、[MoeWalls](https://moewalls.com/) 和 [MyLiveWallpapers](https://mylivewallpapers.com/) 间切换。三个来源使用同一套卡片、搜索缓存和素材详情。部分下载由来源站点提供，详情页可打开原始链接。
 
 素材详情显示原片和主屏的像素尺寸。桌面默认完整显示，也可选填满屏幕或原始像素。原始像素模式以屏幕像素为单位居中显示，较小的视频可以 1:1 播放。
 
@@ -28,10 +28,10 @@
 bash scripts/build.sh
 ```
 
-应用默认使用本机临时签名，构建也支持通过 `WALLPAPER_SIGNING_IDENTITY` 指定 Developer ID。发布时先更新 `Info.plist` 的版本及构建号，并提交到 GitHub。用对应版本的 tag 创建 GitHub Release，同时上传 `build` 内同版本的 DMG。以 v1.6.0 为例。
+应用默认使用本机临时签名，构建也支持通过 `WALLPAPER_SIGNING_IDENTITY` 指定 Developer ID。发布时先更新 `Info.plist` 的版本及构建号，并提交到 GitHub。用对应版本的 tag 创建 GitHub Release，同时上传 `build` 内同版本的 DMG。以 v1.7.0 为例。
 
 ```sh
-gh release create v1.6.0 build/Swayframe-1.6.0-arm64.dmg \
+gh release create v1.7.0 build/Swayframe-1.7.0-arm64.dmg \
   --repo Conlin-Git/Swayframe --target main \
-  --title 'Swayframe 1.6.0' --notes '新增下载管理和后台壁纸播放。'
+  --title 'Swayframe 1.7.0' --notes '统一原生图库，支持批量导入。'
 ```

@@ -2,7 +2,6 @@ import AppKit
 import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
-import WebKit
 
 struct Wallpaper: Equatable {
     let title: String
@@ -19,29 +18,40 @@ struct Wallpaper: Equatable {
     }
 
     func download(from remote: URL, require4K: Bool, session: URLSession,
-                  progress: (@Sendable (TransferProgress) -> Void)? = nil) async throws -> Wallpaper {
+                  progress: (@Sendable (TransferProgress) -> Void)? = nil,
+                  headers: [String: String] = [:], acceptedHost: String? = nil) async throws -> Wallpaper {
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: url.path) { return self }
 
+        var request = URLRequest(url: remote)
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         let (temporary, response): (URL, URLResponse)
         if let progress {
             let transfer = TrackedTransfer(report: progress)
-            (temporary, response) = try await transfer.download(from: remote, configuration: session.configuration)
+            (temporary, response) = try await transfer.download(request, configuration: session.configuration)
         } else {
-            (temporary, response) = try await session.download(from: remote)
+            (temporary, response) = try await session.download(for: request)
         }
         defer { try? fileManager.removeItem(at: temporary) }
         try Task.checkCancellation()
+        let host = response.url?.host
+        let matchesSource = host == remote.host || acceptedHost.map { source in
+            host == source || host?.hasSuffix("." + source) == true
+        } == true
         guard (response as? HTTPURLResponse)?.statusCode == 200, remote.scheme == "https",
-              response.url?.scheme == "https", response.url?.host == remote.host else {
+              response.url?.scheme == "https", matchesSource else {
             throw WallpaperError.downloadFailed
         }
 
         let folder = url.deletingLastPathComponent()
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         let staging = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
-        try fileManager.moveItem(at: temporary, to: staging)
         defer { try? fileManager.removeItem(at: staging) }
+        if acceptedHost != nil, try VideoArchive.isZIP(temporary) {
+            try VideoArchive.extract(from: temporary, to: staging)
+        } else {
+            try fileManager.moveItem(at: temporary, to: staging)
+        }
         let asset = try await Wallpaper(title: title, url: staging).playableAsset()
         if require4K {
             let size = try await asset.displayVideoSize()
@@ -184,6 +194,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     @Published private(set) var isPaused = false
     @Published private(set) var libraryIsVisible = false
     @Published private(set) var imports: [Wallpaper] = []
+    @Published private(set) var downloadedVideos: [Wallpaper] = []
     @Published var category: LibraryCategory = .all
     @Published var searchText = ""
     @Published private(set) var screenPixelSize = CGSize.zero
@@ -201,9 +212,6 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     private var previousDownloadDirectories: [URL]
     let updater = ReleaseUpdater()
     let downloads = DownloadCenter()
-    private lazy var browserDownloads = WallpaperBrowserDownloads(center: downloads) { [weak self] in
-        self?.downloadRevision += 1
-    }
 
     let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("local.codex.desktopwallpaper/ESA-Hubble", isDirectory: true)
@@ -212,13 +220,13 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     var canRestoreSystemWallpaper: Bool { currentWallpaper != nil || loadingTitle != nil }
     var visibleItems: [LibraryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let items = imports.map(LibraryItem.local) + OnlineVideo.collection.map(LibraryItem.online)
+        let items = (imports + downloadedVideos).map(LibraryItem.local) + OnlineVideo.collection.map(LibraryItem.online)
         return items.filter { $0.matches(category: category, query: query) }
     }
 
     var visibleSelection: LibraryItem? {
         let items = visibleItems
-        if let previewSelection, items.contains(previewSelection) { return previewSelection }
+        if let previewSelection, let selected = items.first(where: { $0.id == previewSelection.id }) { return selected }
         return items.first
     }
 
@@ -261,7 +269,6 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelRequest()
-        browserDownloads.cancelAll()
     }
 
     private func installMainMenu() {
@@ -328,14 +335,8 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         }
     }
 
-    func startSourceDownload(_ download: WKDownload, source: AnimeSource) {
-        let directory = downloadDirectory.appendingPathComponent(source.rawValue, isDirectory: true)
-        browserDownloads.start(download, from: source, directory: directory)
-    }
-
     private func cancelDownload(_ id: UUID) {
         if id == activeDownloadID { cancelRequest() }
-        else { browserDownloads.cancel(id) }
     }
 
     func showSettings(activate: Bool = true) {
@@ -429,9 +430,20 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     func downloadedWallpapers() async -> [DownloadedWallpaper] {
         let roots = downloadRoots
         let imported = Set(imports.map { $0.url.standardizedFileURL.path })
-        return await Task.detached(priority: .utility) {
+        var result = await Task.detached(priority: .utility) {
             DownloadedWallpaper.scan(roots: roots, excluding: imported)
         }.value
+        let titles = await AnimeSearchCache.shared.titles(for: Set(result.compactMap(\.animeID)))
+        for index in result.indices {
+            if let id = result[index].animeID, let title = titles[id] { result[index].title = title }
+        }
+        return result
+    }
+
+    func refreshDownloadedVideos() async {
+        let files = await downloadedWallpapers()
+        guard !Task.isCancelled else { return }
+        downloadedVideos = files.filter(\.isVideo).map { Wallpaper(title: $0.title, url: $0.file) }
     }
 
     func isWallpaperInUse(_ file: URL) -> Bool {
@@ -464,22 +476,33 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         let panel = NSOpenPanel()
         panel.title = "选择视频壁纸"
         panel.prompt = "导入"
+        panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, UTType(filenameExtension: "m4v")].compactMap { $0 }
         panel.directoryURL = .picturesDirectory
         NSApp.activate()
         panel.begin { [weak self] result in
-            guard result == .OK, let url = panel.url, let self else { return }
-            self.category = .local
-            self.searchText = ""
-            if let existing = self.imports.first(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
-                self.previewSelection = .local(existing)
-                return
-            }
-            let item = Wallpaper(title: url.deletingPathExtension().lastPathComponent, url: url)
-            self.imports.append(item)
-            self.defaults.set(self.imports.map { $0.url.path }, forKey: "importedVideoPaths")
-            self.previewSelection = .local(item)
+            guard result == .OK else { return }
+            self?.importVideos(panel.urls)
         }
+    }
+
+    func importVideos(_ urls: [URL]) {
+        let known = imports + downloadedVideos
+        var existing = Set(known.map { $0.url.standardizedFileURL.path })
+        let additions = urls.map(\.standardizedFileURL).filter { existing.insert($0.path).inserted }.map {
+            Wallpaper(title: $0.deletingPathExtension().lastPathComponent, url: $0)
+        }
+        guard let first = additions.first ?? known.first(where: { wallpaper in
+            urls.contains { $0.standardizedFileURL.path == wallpaper.url.standardizedFileURL.path }
+        }) else { return }
+        if !additions.isEmpty {
+            imports.append(contentsOf: additions)
+            defaults.set(imports.map { $0.url.path }, forKey: "importedVideoPaths")
+            downloadRevision += 1
+        }
+        category = .local
+        searchText = ""
+        previewSelection = .local(first)
     }
 
     private func load(_ title: String, trackDownload: Bool,

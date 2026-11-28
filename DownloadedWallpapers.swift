@@ -45,7 +45,9 @@ struct DownloadedWallpaper: Identifiable, Sendable {
             for source in [AnimeSource.moeWalls, .myLiveWallpapers] {
                 for file in files(in: root.appendingPathComponent(source.rawValue, isDirectory: true))
                     where ["mp4", "m4v", "mov", "zip"].contains(file.pathExtension.lowercased()) {
-                    add(file, title: file.deletingPathExtension().lastPathComponent, source: source.rawValue)
+                    let name = file.deletingPathExtension().lastPathComponent
+                    let id = Int(name).flatMap { (source.idOffset..<(source.idOffset + 100_000_000)).contains($0) ? $0 : nil }
+                    add(file, title: name, source: source.rawValue, animeID: id)
                 }
             }
         }
@@ -93,14 +95,8 @@ struct DownloadedWallpapersView: View {
         }
         .task(id: app.downloadRevision) {
             isScanning = true
-            var found = await app.downloadedWallpapers()
+            let found = await app.downloadedWallpapers()
             guard !Task.isCancelled else { return }
-            let animeIDs = Set(found.compactMap(\.animeID))
-            let titles = await AnimeSearchCache.shared.titles(for: animeIDs)
-            guard !Task.isCancelled else { return }
-            for index in found.indices {
-                if let id = found[index].animeID, let title = titles[id] { found[index].title = title }
-            }
             entries = found
             isScanning = false
         }

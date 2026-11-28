@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 
 struct AnimeGallery: View {
     @ObservedObject var library: AnimeLibrary
@@ -7,12 +6,11 @@ struct AnimeGallery: View {
     @Binding var showsFavorites: Bool
     @Binding var scrollID: Int?
     @Binding var source: AnimeSource
-    let startDownload: (WKDownload, AnimeSource) -> Void
     let onSelect: (AnimeVideo) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 158, maximum: 280), spacing: 14, alignment: .top)]
 
-    private var query: AnimeQuery { AnimeQuery(search) }
+    private var query: AnimeQuery { AnimeQuery(search, source: source) }
     private var results: AnimeLibrary.Results? {
         guard library.results?.query == query else { return nil }
         return library.results
@@ -33,21 +31,15 @@ struct AnimeGallery: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             controls
-            if usesNativeGallery {
-                gallery
-            } else {
-                WallpaperSourceBrowser(source: source, query: query, startDownload: startDownload).id(source)
-            }
+            gallery
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: BrowseQuery(query: query, favorites: showsFavorites, source: source)) {
-            guard !showsFavorites && usesNativeGallery else { return }
+        .task(id: BrowseQuery(query: query, favorites: showsFavorites)) {
+            guard !showsFavorites else { return }
             let query = self.query
-            await library.open(query, debounce: query == AnimeQuery("") ? .zero : .milliseconds(280))
+            await library.open(query, debounce: search.isEmpty ? .zero : .milliseconds(280))
         }
     }
-
-    private var usesNativeGallery: Bool { showsFavorites || source == .catalog }
 
     private var gallery: some View {
         ScrollViewReader { proxy in
@@ -145,7 +137,6 @@ struct AnimeGallery: View {
 
     private var status: String {
         if showsFavorites { return "\(visibleItems.count) 个收藏" }
-        if !usesNativeGallery { return "在应用内浏览 \(source.rawValue)" }
         if searchFailed { return "搜索失败" }
         if isSearching { return search.isEmpty ? "正在载入图库…" : "正在搜索…" }
         guard let results else { return "" }
@@ -201,7 +192,6 @@ struct AnimeGallery: View {
     private struct BrowseQuery: Equatable {
         let query: AnimeQuery
         let favorites: Bool
-        let source: AnimeSource
     }
 }
 

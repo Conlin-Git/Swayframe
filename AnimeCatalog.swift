@@ -7,21 +7,33 @@ struct AnimeVideo: Codable, Equatable, Identifiable, Sendable {
     let id: Int
     let title: String
     let sourceURL: URL
-    let previewURL: URL
-    let downloadURL: URL
+    let previewURL: URL?
+    let downloadURL: URL?
     let thumbnailURL: URL?
     let fallbackThumbnailURL: URL?
     let tags: [Int]?
+    let origin: AnimeSource?
+
+    var source: AnimeSource { origin ?? .catalog }
 
     func cachedWallpaper(in cache: URL, preview: Bool = false) -> Wallpaper {
         let name = preview ? "preview-\(id).mp4" : "\(id).mp4"
-        return Wallpaper(title: title, url: cache.appendingPathComponent("anime", isDirectory: true).appendingPathComponent(name))
+        let folder = source == .catalog ? "anime" : source.rawValue
+        return Wallpaper(title: title, url: cache.appendingPathComponent(folder, isDirectory: true).appendingPathComponent(name))
     }
 
     func localWallpaper(cache: URL, session: URLSession, preview: Bool = false,
                         progress: (@Sendable (TransferProgress) -> Void)? = nil) async throws -> Wallpaper {
         let wallpaper = cachedWallpaper(in: cache, preview: preview)
-        return try await wallpaper.download(from: preview ? previewURL : downloadURL, require4K: !preview, session: session, progress: progress)
+        if FileManager.default.fileExists(atPath: wallpaper.url.path) { return wallpaper }
+        if source == .catalog {
+            guard let remote = preview ? previewURL : downloadURL else { throw WallpaperError.sourceUnavailable }
+            return try await wallpaper.download(from: remote, require4K: !preview, session: session, progress: progress)
+        }
+        let details = try await ExternalAnimeCatalog.details(self)
+        guard let remote = preview ? details.preview : details.download else { throw WallpaperError.sourceUnavailable }
+        return try await wallpaper.download(from: remote, require4K: !preview, session: session, progress: progress,
+                                            headers: details.headers, acceptedHost: source.host)
     }
 }
 
@@ -76,6 +88,7 @@ struct AnimeSeries: Equatable, Sendable {
 struct AnimeQuery: Equatable, Sendable {
     let series: AnimeSeries?
     let keywords: String
+    let source: AnimeSource
 
     static let suggestions = ["持剑", "月夜", "龙", "原神", "鸣潮", "星穹铁道"]
     private static let translations = [
@@ -89,7 +102,8 @@ struct AnimeQuery: Equatable, Sendable {
         ([series.title] + series.aliases).map { (name: normalize($0), series: series) }
     }.sorted { $0.name.count > $1.name.count }
 
-    init(_ input: String) {
+    init(_ input: String, source: AnimeSource = .catalog) {
+        self.source = source
         let text = Self.normalize(input)
         let seriesName = Self.seriesNames.first { text == $0.name || text.hasPrefix($0.name + " ") }
         series = seriesName?.series
@@ -125,7 +139,8 @@ struct AnimeQuery: Equatable, Sendable {
 
     var cacheIdentity: String {
         let tagIDs = series?.tags.map(String.init).joined(separator: ",") ?? ""
-        return "\(series?.title ?? "")|\(tagIDs)|\(keywords)"
+        let terms = "\(series?.title ?? "")|\(tagIDs)|\(keywords)"
+        return source == .catalog ? terms : "\(source.rawValue)|\(terms)"
     }
 
     private static func normalize(_ text: String) -> String {
@@ -179,6 +194,7 @@ enum AnimeCatalog {
     }
 
     static func fetch(query: AnimeQuery, page: Int, session: URLSession = .shared) async throws -> Page {
+        if query.source != .catalog { return try await ExternalAnimeCatalog.fetch(query: query, page: page) }
         var address = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
         var parameters = [URLQueryItem(name: "categories[terms]", value: "4,70"),
                           URLQueryItem(name: "categories[operator]", value: "AND"),
@@ -233,7 +249,7 @@ enum AnimeCatalog {
             .first { isMediaURL($0, extensions: imageExtensions) }
         return AnimeVideo(id: post.id, title: title, sourceURL: post.link, previewURL: previewURL,
                           downloadURL: downloadURL, thumbnailURL: thumbnail ?? poster,
-                          fallbackThumbnailURL: thumbnail == nil ? nil : poster, tags: post.tags)
+                          fallbackThumbnailURL: thumbnail == nil ? nil : poster, tags: post.tags, origin: nil)
     }
 
     private static func sourceURL(in html: String, pattern: NSRegularExpression, extensions: Set<String>) -> URL? {

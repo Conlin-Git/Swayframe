@@ -21,11 +21,11 @@ final class TrackedTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     init(report: @escaping @Sendable (TransferProgress) -> Void) { self.report = report }
 
-    func download(from url: URL, configuration: URLSessionConfiguration) async throws -> (URL, URLResponse) {
+    func download(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (URL, URLResponse) {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-                let task = session.downloadTask(with: url)
+                let task = session.downloadTask(with: request)
                 let shouldStart = lock.withLock {
                     guard !canceled else { return false }
                     self.task = task
@@ -124,11 +124,6 @@ final class DownloadCenter: ObservableObject {
         }
         entries = [entry] + previous
         return entry.id
-    }
-
-    func rename(_ id: UUID, to title: String) {
-        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status == .running else { return }
-        entries[index].title = title
     }
 
     func update(_ id: UUID, _ progress: TransferProgress) {

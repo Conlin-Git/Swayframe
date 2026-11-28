@@ -1,6 +1,7 @@
 import AppKit
 import AVKit
 import SwiftUI
+import WebKit
 
 enum LibraryItem: Equatable, Identifiable {
     case local(Wallpaper)
@@ -28,7 +29,7 @@ enum LibraryItem: Equatable, Identifiable {
         case let .local(wallpaper):
             "本地 · \(wallpaper.url.pathExtension.uppercased())"
         case let .online(video): "\(video.provider.rawValue) · 4K"
-        case .anime: "LiveWallpapers4Free · 4K"
+        case let .anime(video): "\(video.source.rawValue) · 4K"
         }
     }
 
@@ -36,7 +37,7 @@ enum LibraryItem: Equatable, Identifiable {
         switch self {
         case .local: nil
         case let .online(video): (video.credit, video.sourceURL)
-        case let .anime(video): ("LiveWallpapers4Free · 素材来源", video.sourceURL)
+        case let .anime(video): ("\(video.source.rawValue) · 素材来源", video.sourceURL)
         }
     }
 
@@ -72,8 +73,9 @@ enum LibraryItem: Equatable, Identifiable {
         switch self {
         case let .local(wallpaper): current == wallpaper
         case let .online(video): current?.title == video.title && current?.url.lastPathComponent == video.filename
-        case let .anime(video): current?.url.lastPathComponent == "\(video.id).mp4" &&
-            current?.url.deletingLastPathComponent().lastPathComponent == "anime"
+        case let .anime(video):
+            current?.url.lastPathComponent == "\(video.id).mp4" &&
+                current?.url.deletingLastPathComponent().lastPathComponent == (video.source == .catalog ? "anime" : video.source.rawValue)
         }
     }
 
@@ -133,7 +135,7 @@ struct LibraryView: View {
                     animeContent
                 } else if let item = app.visibleSelection {
                     details(item)
-                } else if app.category == .local && app.imports.isEmpty {
+                } else if app.category == .local && app.imports.isEmpty && app.downloadedVideos.isEmpty {
                     ContentUnavailableView {
                         Label("暂无本地视频", systemImage: "film")
                     } actions: {
@@ -150,6 +152,7 @@ struct LibraryView: View {
         .background(canvas)
         .preferredColorScheme(.dark)
         .tint(accent)
+        .task(id: app.downloadRevision) { await app.refreshDownloadedVideos() }
         .alert("壁纸播放失败", isPresented: Binding(
             get: { app.playbackError != nil }, set: { if !$0 { app.playbackError = nil } }
         )) {
@@ -343,7 +346,7 @@ struct LibraryView: View {
             }
         } else {
             AnimeGallery(library: animeLibrary, search: $animeSearch, showsFavorites: $showAnimeFavorites,
-                         scrollID: $animeScrollID, source: $animeSource, startDownload: app.startSourceDownload) {
+                         scrollID: $animeScrollID, source: $animeSource) {
                 animeSelection = $0
             }
         }
@@ -532,6 +535,7 @@ private struct MaterialPreview: View {
     let downloaded: Wallpaper?
     @State private var player: AVQueuePlayer?
     @State private var looper: AVPlayerLooper?
+    @State private var webm: URL?
     @State private var failed = false
     @State private var showsVideo = false
     @State private var attempt = 0
@@ -548,6 +552,8 @@ private struct MaterialPreview: View {
             Color.black
             if let player {
                 NativePlayer(player: player).accessibilityLabel("\(item.title)视频预览")
+            } else if let webm {
+                WebMPlayer(url: webm).accessibilityLabel("\(item.title)视频预览")
             } else {
                 CachedArtwork(source: item.thumbnailSource, contentMode: .fit)
                 if showsVideo {
@@ -584,10 +590,19 @@ private struct MaterialPreview: View {
             player?.pause()
             player = nil
             looper = nil
+            webm = nil
             failed = false
             previewSize = nil
             guard visible && showsVideo else { return }
             do {
+                if downloaded == nil, case let .anime(video) = item, video.source == .moeWalls {
+                    let localWebM = try await ExternalAnimeCatalog.cachedWebM(for: video, in: cache)
+                    try Task.checkCancellation()
+                    if let localWebM {
+                        webm = localWebM
+                        return
+                    }
+                }
                 let asset = try await item.previewAsset(cache: cache, downloaded: downloaded)
                 let size = try await asset.displayVideoSize()
                 try Task.checkCancellation()
@@ -603,6 +618,33 @@ private struct MaterialPreview: View {
         }
         .onChange(of: visible) { if !visible { showsVideo = false } }
         .onDisappear { player?.pause() }
+    }
+}
+
+private struct WebMPlayer: NSViewRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> LocalVideoDelegate { LocalVideoDelegate() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.mediaTypesRequiringUserActionForPlayback = []
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = context.coordinator
+        view.loadFileURL(url, allowingReadAccessTo: url)
+        return view
+    }
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {}
+
+    final class LocalVideoDelegate: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript("""
+                (() => { const video = document.querySelector('video');
+                  if (video) { video.muted = true; video.loop = true; video.play().catch(() => {}); }
+                })()
+                """)
+        }
     }
 }
 
