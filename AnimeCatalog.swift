@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CryptoKit
 import Foundation
 
 struct AnimeVideo: Codable, Equatable, Identifiable, Sendable {
@@ -38,7 +39,7 @@ struct AnimeSeries: Equatable, Sendable {
     }
 
     // WordPress tag IDs from the wallpaper source. A series can use several tags.
-    static let popular: [Self] = [
+    private static let popular: [Self] = [
         .init(title: "约会大作战", tags: [1486, 2376, 2377], aliases: ["約會大作戰", "Date A Live"],
               titleMarkers: ["date a live", "约会大作战", "約會大作戰", "tokisaki", "yatokami",
                              "takamiya", "kurumi", "tohka", "kotori", "origami", "yoshino", "mukuro"]),
@@ -56,7 +57,20 @@ struct AnimeSeries: Equatable, Sendable {
         .init(title: "间谍过家家", tags: [4559], aliases: ["間諜過家家", "间谍家家酒", "Spy x Family", "Spy Family"]),
     ]
 
-    static let searchable = popular + [.init(title: "火影忍者", tags: [914], aliases: ["火影", "Naruto"])]
+    static let directory = popular + additional
+    static let featured = Array(directory.prefix(15))
+    static let searchable = directory + [.init(title: "火影忍者", tags: [914], aliases: ["火影", "Naruto"])]
+
+    var sourceName: String {
+        ([title] + aliases).first {
+            $0.unicodeScalars.contains { (65...90).contains($0.value) || (97...122).contains($0.value) } &&
+            $0.unicodeScalars.allSatisfy { $0.value < 0x2E80 }
+        } ?? aliases.first ?? title
+    }
+
+    func matchesName(_ input: String) -> Bool {
+        input.isEmpty || ([title] + aliases).contains { $0.localizedStandardContains(input) }
+    }
 }
 
 struct AnimeQuery: Equatable, Sendable {
@@ -86,17 +100,32 @@ struct AnimeQuery: Equatable, Sendable {
     func matches(_ video: AnimeVideo) -> Bool {
         let searchable = Self.normalize(video.title + " " + video.sourceURL.lastPathComponent)
         if let series {
-            let hasSeries = video.tags.map { !Set(series.tags).isDisjoint(with: $0) } ??
-                ([series.title] + series.aliases).contains { searchable.contains(Self.normalize($0)) }
+            let hasSeries: Bool
+            if !series.tags.isEmpty, let tags = video.tags {
+                hasSeries = !Set(series.tags).isDisjoint(with: tags)
+            } else {
+                hasSeries = ([series.title] + series.aliases).contains { searchable.contains(Self.normalize($0)) }
+            }
             if !hasSeries || !acceptsSeriesTitle(video.title) { return false }
         }
         return keywords.split(separator: " ").allSatisfy { searchable.contains($0) }
     }
 
     func acceptsSeriesTitle(_ title: String) -> Bool {
-        guard let markers = series?.titleMarkers, !markers.isEmpty else { return true }
+        guard let series else { return true }
+        let markers = series.tags.isEmpty ? [series.title] + series.aliases : series.titleMarkers
+        guard !markers.isEmpty else { return true }
         let normalized = Self.normalize(title)
-        return markers.contains { normalized.contains($0) }
+        return markers.contains { normalized.contains(Self.normalize($0)) }
+    }
+
+    var sourceText: String {
+        [series?.sourceName ?? "", keywords].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    var cacheIdentity: String {
+        let tagIDs = series?.tags.map(String.init).joined(separator: ",") ?? ""
+        return "\(series?.title ?? "")|\(tagIDs)|\(keywords)"
     }
 
     private static func normalize(_ text: String) -> String {
@@ -114,7 +143,7 @@ enum AnimeCatalog {
     private static let downloadPattern = try! NSRegularExpression(pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*[\"'](https://livewallpapers4free\.com/download/[0-9]+/?)[\"'][^>]*>(.*?)</a>"#)
     private static let entityPattern = try! NSRegularExpression(pattern: #"&(#x[0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt|nbsp|times|ndash|mdash|rsquo|lsquo);"#)
 
-    struct Page: Sendable {
+    struct Page: Codable, Sendable {
         let items: [AnimeVideo]
         let total: Int
         let next: Int?
@@ -157,10 +186,11 @@ enum AnimeCatalog {
                           URLQueryItem(name: "_embed", value: "wp:featuredmedia"),
                           URLQueryItem(name: "per_page", value: String(pageSize)),
                           URLQueryItem(name: "page", value: String(page))]
-        if let series = query.series {
+        if let series = query.series, !series.tags.isEmpty {
             parameters.append(URLQueryItem(name: "tags", value: series.tags.map(String.init).joined(separator: ",")))
         }
-        if !query.keywords.isEmpty { parameters.append(URLQueryItem(name: "search", value: query.keywords)) }
+        let search = query.series?.tags.isEmpty == true ? query.sourceText : query.keywords
+        if !search.isEmpty { parameters.append(URLQueryItem(name: "search", value: search)) }
         address.queryItems = parameters
         let request = URLRequest(url: address.url!, timeoutInterval: 25)
         let (data, rawResponse) = try await session.data(for: request)
@@ -239,6 +269,48 @@ enum AnimeCatalog {
     }
 }
 
+actor AnimeSearchCache {
+    static let shared = AnimeSearchCache(folder: URL.cachesDirectory
+        .appendingPathComponent("local.codex.desktopwallpaper/AnimeSearch-v1", isDirectory: true))
+
+    private let folder: URL
+    private let maxEntries = 100
+
+    init(folder: URL) { self.folder = folder }
+
+    func page(for query: AnimeQuery) -> AnimeCatalog.Page? {
+        let destination = file(for: query)
+        guard let data = try? Data(contentsOf: destination),
+              let page = try? JSONDecoder().decode(AnimeCatalog.Page.self, from: data) else { return nil }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+        return page
+    }
+
+    func store(_ page: AnimeCatalog.Page, for query: AnimeQuery) {
+        let manager = FileManager.default
+        guard let data = try? JSONEncoder().encode(page), data.count <= 256 * 1024 else { return }
+        do {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: file(for: query), options: .atomic)
+        } catch { return }
+
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        guard let files = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
+                                                           options: .skipsHiddenFiles) else { return }
+        let entries = files.filter { $0.pathExtension == "json" }
+        guard entries.count > maxEntries else { return }
+        let byRecency = entries.map {
+            ($0, (try? $0.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }
+        for (url, _) in byRecency.dropFirst(maxEntries) { try? manager.removeItem(at: url) }
+    }
+
+    private func file(for query: AnimeQuery) -> URL {
+        let key = SHA256.hash(data: Data(query.cacheIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder.appendingPathComponent(key).appendingPathExtension("json")
+    }
+}
+
 @MainActor
 final class AnimeLibrary: ObservableObject {
     struct Results {
@@ -250,30 +322,30 @@ final class AnimeLibrary: ObservableObject {
 
     @Published private(set) var results: Results?
     @Published private(set) var favorites: [AnimeVideo]
-    @Published private(set) var isLoading = false
-    @Published private(set) var failed = false
+    @Published private(set) var loadingPage: Int?
+    @Published private(set) var failedPage: Int?
     private(set) var requestedQuery: AnimeQuery?
     private var generation = UUID()
+    private let cache: AnimeSearchCache
+    private let fetch: @Sendable (AnimeQuery, Int) async throws -> AnimeCatalog.Page
+    var isLoading: Bool { loadingPage != nil }
+    var failed: Bool { failedPage != nil }
 
-    init() {
+    init(cache: AnimeSearchCache = .shared,
+         fetch: @escaping @Sendable (AnimeQuery, Int) async throws -> AnimeCatalog.Page = {
+             try await AnimeCatalog.fetch(query: $0, page: $1)
+         }) {
+        self.cache = cache
+        self.fetch = fetch
         let data = UserDefaults.standard.data(forKey: "animeFavorites") ?? Data()
         favorites = (try? JSONDecoder().decode([AnimeVideo].self, from: data)) ?? []
     }
 
-    func open(_ query: AnimeQuery) async {
+    func open(_ query: AnimeQuery, debounce: Duration = .zero) async {
         guard !Task.isCancelled else { return }
-        if results?.query == query {
-            if requestedQuery != query {
-                generation = UUID()
-                requestedQuery = query
-                failed = false
-                isLoading = false
-            }
-            return
-        }
         generation = UUID()
         requestedQuery = query
-        await load(page: 1, query: query)
+        await load(page: 1, query: query, debounce: debounce)
     }
 
     func loadMore(_ query: AnimeQuery) async {
@@ -281,21 +353,39 @@ final class AnimeLibrary: ObservableObject {
         await load(page: page, query: query)
     }
 
-    private func load(page: Int, query: AnimeQuery) async {
+    private func load(page: Int, query: AnimeQuery, debounce: Duration = .zero) async {
         let request = generation
-        isLoading = true
-        failed = false
-        defer { if generation == request { isLoading = false } }
+        loadingPage = page
+        failedPage = nil
+        defer { if generation == request { loadingPage = nil } }
         do {
-            let result = try await AnimeCatalog.fetch(query: query, page: page)
+            if page == 1, results?.query != query, let cached = await cache.page(for: query) {
+                try Task.checkCancellation()
+                guard generation == request else { return }
+                results = Results(query: query, items: cached.items, total: cached.total, nextPage: cached.next)
+            }
+            if debounce > .zero { try await Task.sleep(for: debounce) }
+            try Task.checkCancellation()
+            let result = try await fetch(query, page)
             try Task.checkCancellation()
             guard generation == request else { return }
-            var items = page == 1 ? [] : results?.items ?? []
-            var seen = Set(items.map(\.id))
-            items.append(contentsOf: result.items.filter { seen.insert($0.id).inserted })
-            results = Results(query: query, items: items, total: result.total, nextPage: result.next)
+            if page == 1 {
+                let previous = results
+                let canKeepExtraPages = previous?.query == query && previous?.total == result.total &&
+                    previous?.items.prefix(result.items.count).map(\.id) == result.items.map(\.id) &&
+                    (previous?.items.count ?? 0) > result.items.count
+                if !canKeepExtraPages {
+                    results = Results(query: query, items: result.items, total: result.total, nextPage: result.next)
+                }
+                await cache.store(result, for: query)
+            } else {
+                var items = results?.items ?? []
+                var seen = Set(items.map(\.id))
+                items.append(contentsOf: result.items.filter { seen.insert($0.id).inserted })
+                results = Results(query: query, items: items, total: result.total, nextPage: result.next)
+            }
         } catch {
-            if generation == request && !Task.isCancelled { failed = true }
+            if generation == request && !Task.isCancelled { failedPage = page }
         }
     }
 

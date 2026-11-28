@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 struct Wallpaper: Equatable {
     let title: String
@@ -284,12 +285,13 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     private var statusItem: NSStatusItem?
     private var libraryWindow: NSWindow?
     private var downloadsWindow: NSWindow?
-    private var aboutWindow: NSWindow?
+    private var settingsWindow: NSWindow?
     private var playback: [DesktopPlayback] = []
     private var asset: AVURLAsset?
     private var videoSize: CGSize?
     private var request: Task<Void, Never>?
     private var displaysAreAwake = true
+    private let defaults: UserDefaults
     @Published private(set) var currentWallpaper: Wallpaper?
     @Published private(set) var loadingTitle: String?
     @Published private(set) var activeDownloadID: UUID?
@@ -302,17 +304,21 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     @Published var framing: WallpaperFraming = .fit {
         didSet {
             guard framing != oldValue else { return }
-            UserDefaults.standard.set(framing.rawValue, forKey: "wallpaperFraming")
+            defaults.set(framing.rawValue, forKey: "wallpaperFraming")
             playback.forEach { $0.setFraming(framing) }
         }
     }
     @Published var previewSelection: LibraryItem?
     @Published var playbackError: String?
+    @Published private(set) var downloadDirectory: URL
+    private var previousDownloadDirectories: [URL]
     let updater = ReleaseUpdater()
     let downloads = DownloadCenter()
+    private lazy var browserDownloads = WallpaperBrowserDownloads(center: downloads)
 
     let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("local.codex.desktopwallpaper/ESA-Hubble", isDirectory: true)
+    static let defaultDownloadDirectory = URL.downloadsDirectory.appendingPathComponent("Swayframe", isDirectory: true)
 
     var canRestoreSystemWallpaper: Bool { currentWallpaper != nil || loadingTitle != nil }
     var visibleItems: [LibraryItem] {
@@ -327,13 +333,18 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         return items.first
     }
 
-    override init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        downloadDirectory = defaults.string(forKey: "downloadDirectory").map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? Self.defaultDownloadDirectory
+        previousDownloadDirectories = (defaults.stringArray(forKey: "previousDownloadDirectories") ?? [])
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
         super.init()
-        imports = (UserDefaults.standard.stringArray(forKey: "importedVideoPaths") ?? []).map {
+        imports = (defaults.stringArray(forKey: "importedVideoPaths") ?? []).map {
             let url = URL(fileURLWithPath: $0)
             return Wallpaper(title: url.deletingPathExtension().lastPathComponent, url: url)
         }
-        framing = UserDefaults.standard.string(forKey: "wallpaperFraming").flatMap(WallpaperFraming.init(rawValue:)) ?? .fit
+        framing = defaults.string(forKey: "wallpaperFraming").flatMap(WallpaperFraming.init(rawValue:)) ?? .fit
         refreshScreenSize()
     }
 
@@ -356,6 +367,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelRequest()
+        browserDownloads.cancelAll()
         playback.forEach { $0.close() }
     }
 
@@ -372,7 +384,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
             add(isPaused ? "继续播放" : "暂停播放", action: #selector(togglePause), to: menu)
         }
         add("恢复系统壁纸", action: #selector(restoreSystemWallpaper), to: menu)
-        add("关于 \(Self.displayName)…", action: #selector(openAbout), to: menu)
+        add("设置…", action: #selector(openSettings), to: menu).keyEquivalent = ","
         add("退出 \(Self.displayName)", action: #selector(quit), to: menu)
     }
 
@@ -387,11 +399,11 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     @objc private func openLibrary() { showLibrary() }
 
     @objc private func openDownloads() { showDownloads() }
-    @objc private func openAbout() { showAbout() }
+    @objc private func openSettings() { showSettings() }
 
     func showDownloads(activate: Bool = true) {
         if downloadsWindow == nil {
-            let view = DownloadsView(center: downloads) { [weak self] in self?.cancelRequest() }
+            let view = DownloadsView(center: downloads) { [weak self] id in self?.cancelDownload(id) }
             downloadsWindow = auxiliaryWindow("下载", width: 520, height: 360, content: view, resizable: true)
         }
         if activate {
@@ -400,14 +412,23 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         }
     }
 
-    func showAbout(activate: Bool = true) {
-        if aboutWindow == nil {
-            aboutWindow = auxiliaryWindow("关于 \(Self.displayName)", width: 530, height: 430,
-                                          content: AboutWallpaperView(updater: updater), resizable: false)
+    func startSourceDownload(_ download: WKDownload, source: AnimeSource) {
+        browserDownloads.start(download, from: source, directory: downloadDirectory)
+    }
+
+    private func cancelDownload(_ id: UUID) {
+        if id == activeDownloadID { cancelRequest() }
+        else { browserDownloads.cancel(id) }
+    }
+
+    func showSettings(activate: Bool = true) {
+        if settingsWindow == nil {
+            settingsWindow = auxiliaryWindow("Swayframe 设置", width: 700, height: 478,
+                                             content: WallpaperSettingsView(app: self), resizable: false)
         }
         if activate {
             NSApp.activate()
-            aboutWindow?.makeKeyAndOrderFront(nil)
+            settingsWindow?.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -464,15 +485,35 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func apply(_ item: LibraryItem) {
-        let cache = self.cache
-        let needsDownload = item.cachedOriginal(in: cache).map { !FileManager.default.fileExists(atPath: $0.url.path) } ?? false
+        let directory = downloadDirectory
+        let cached = existingDownload(of: item)
+        let needsDownload = cached == nil && item.cachedOriginal(in: directory) != nil
         load(item.title, trackDownload: needsDownload) { progress in
+            if let cached { return cached }
             switch item {
             case let .local(wallpaper): return wallpaper
-            case let .online(video): return try await video.localWallpaper(cache: cache, session: .shared, progress: progress)
-            case let .anime(video): return try await video.localWallpaper(cache: cache, session: .shared, progress: progress)
+            case let .online(video): return try await video.localWallpaper(cache: directory, session: .shared, progress: progress)
+            case let .anime(video): return try await video.localWallpaper(cache: directory, session: .shared, progress: progress)
             }
         }
+    }
+
+    func existingDownload(of item: LibraryItem) -> Wallpaper? {
+        for directory in [downloadDirectory] + previousDownloadDirectories + [cache] {
+            if let original = item.cachedOriginal(in: directory), FileManager.default.fileExists(atPath: original.url.path) {
+                return original
+            }
+        }
+        return nil
+    }
+
+    func changeDownloadDirectory(to directory: URL) {
+        let directory = directory.standardizedFileURL
+        guard directory.path != downloadDirectory.path else { return }
+        previousDownloadDirectories = [downloadDirectory] + previousDownloadDirectories.filter { $0.path != directory.path }
+        defaults.set(previousDownloadDirectories.map(\.path), forKey: "previousDownloadDirectories")
+        defaults.set(directory.path, forKey: "downloadDirectory")
+        downloadDirectory = directory
     }
 
     func openVideo() {
@@ -492,7 +533,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
             }
             let item = Wallpaper(title: url.deletingPathExtension().lastPathComponent, url: url)
             self.imports.append(item)
-            UserDefaults.standard.set(self.imports.map { $0.url.path }, forKey: "importedVideoPaths")
+            self.defaults.set(self.imports.map { $0.url.path }, forKey: "importedVideoPaths")
             self.previewSelection = .local(item)
         }
     }
@@ -523,7 +564,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
                 self.isPaused = false
                 self.rebuildDesktop()
                 let bytes = (try? wallpaper.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
-                self.endRequest(.completed, finalBytes: bytes)
+                self.endRequest(.completed, finalBytes: bytes, file: wallpaper.url)
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.endRequest(.failed(error.localizedDescription))
@@ -537,8 +578,8 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         endRequest(.canceled)
     }
 
-    private func endRequest(_ status: DownloadCenter.Status, finalBytes: Int64? = nil) {
-        if let id = activeDownloadID { downloads.finish(id, as: status, finalBytes: finalBytes) }
+    private func endRequest(_ status: DownloadCenter.Status, finalBytes: Int64? = nil, file: URL? = nil) {
+        if let id = activeDownloadID { downloads.finish(id, as: status, finalBytes: finalBytes, file: file) }
         activeDownloadID = nil
         request = nil
         loadingTitle = nil

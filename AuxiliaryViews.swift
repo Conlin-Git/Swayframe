@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-private let panelBackground = Color(red: 0.073, green: 0.082, blue: 0.106)
-private let panelAccent = Color(red: 0.67, green: 0.73, blue: 1)
-private let panelSeparator = Color.white.opacity(0.09)
+let panelBackground = Color(red: 0.073, green: 0.082, blue: 0.106)
+let panelAccent = Color(red: 0.67, green: 0.73, blue: 1)
+let panelSeparator = Color.white.opacity(0.09)
 
 struct TransferProgress: Sendable {
     let received: Int64
@@ -99,10 +99,11 @@ final class DownloadCenter: ObservableObject {
 
     struct Entry: Identifiable {
         let id = UUID()
-        let title: String
+        var title: String
         var status: Status = .running
         var received: Int64 = 0
         var expected: Int64 = 0
+        var file: URL?
 
         var fraction: Double? {
             guard expected > 0 else { return nil }
@@ -111,43 +112,56 @@ final class DownloadCenter: ObservableObject {
     }
 
     @Published private(set) var entries: [Entry] = []
-    private var lastProgressUpdate: ContinuousClock.Instant?
+    private var lastProgressUpdate: [UUID: ContinuousClock.Instant] = [:]
 
     func begin(_ title: String) -> UUID {
         let entry = Entry(title: title)
-        entries = [entry] + Array(entries.prefix(29))
-        lastProgressUpdate = nil
+        var retainedHistory = 0
+        let previous = entries.filter {
+            if $0.status == .running { return true }
+            retainedHistory += 1
+            return retainedHistory < 30
+        }
+        entries = [entry] + previous
         return entry.id
+    }
+
+    func rename(_ id: UUID, to title: String) {
+        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status == .running else { return }
+        entries[index].title = title
     }
 
     func update(_ id: UUID, _ progress: TransferProgress) {
         guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status == .running,
-              progress.received >= entries[index].received else { return }
+              progress.received >= entries[index].received,
+              progress.received != entries[index].received || max(0, progress.expected) != entries[index].expected else { return }
         let now = ContinuousClock.now
-        if let previous = lastProgressUpdate, now - previous < .milliseconds(160),
+        if let previous = lastProgressUpdate[id], now - previous < .milliseconds(160),
            progress.expected <= 0 || progress.received < progress.expected { return }
-        lastProgressUpdate = now
+        lastProgressUpdate[id] = now
         var entry = entries[index]
         entry.received = progress.received
         entry.expected = max(0, progress.expected)
         entries[index] = entry
     }
 
-    func finish(_ id: UUID, as status: Status, finalBytes: Int64? = nil) {
+    func finish(_ id: UUID, as status: Status, finalBytes: Int64? = nil, file: URL? = nil) {
         guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status == .running else { return }
         var entry = entries[index]
         entry.status = status
+        entry.file = file
         if let finalBytes, status == .completed {
             entry.received = finalBytes
             entry.expected = finalBytes
         }
         entries[index] = entry
+        lastProgressUpdate[id] = nil
     }
 }
 
 struct DownloadsView: View {
     @ObservedObject var center: DownloadCenter
-    let cancel: () -> Void
+    let cancel: (UUID) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -203,12 +217,15 @@ struct DownloadsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if entry.status == .running {
-                Button(action: cancel) {
+                Button { cancel(entry.id) } label: {
                     Text("取消").font(.caption.weight(.medium)).foregroundStyle(.white)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
+            } else if let file = entry.file {
+                Button("显示文件") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    .buttonStyle(.borderless)
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
@@ -257,7 +274,7 @@ struct AboutWallpaperView: View {
                 .font(.caption).foregroundStyle(.tertiary).padding(.top, 24)
         }
         .padding(.horizontal, 32).padding(.vertical, 25)
-        .frame(width: 530)
+        .frame(maxWidth: .infinity)
         .frame(minHeight: 430)
         .background(panelBackground)
         .tint(panelAccent)

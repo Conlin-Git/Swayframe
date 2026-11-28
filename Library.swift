@@ -90,20 +90,15 @@ enum LibraryItem: Equatable, Identifiable {
         return "下载并核验 3840×2160 原文件"
     }
 
-    func previewAsset(cache: URL, session: URLSession = .shared) async throws -> AVURLAsset {
+    func previewAsset(cache: URL, downloaded: Wallpaper?, session: URLSession = .shared) async throws -> AVURLAsset {
+        if let downloaded { return try await downloaded.playableAsset() }
         switch self {
         case let .local(wallpaper):
             return try await wallpaper.playableAsset()
         case let .online(video):
-            let cached = video.cachedWallpaper(in: cache)
-            if FileManager.default.fileExists(atPath: cached.url.path) {
-                return try await cached.playableAsset()
-            }
             let preview = try await video.localWallpaper(cache: cache, session: session, preview: true)
             return try await preview.playableAsset()
         case let .anime(video):
-            let cached = video.cachedWallpaper(in: cache)
-            if FileManager.default.fileExists(atPath: cached.url.path) { return try await cached.playableAsset() }
             let preview = try await video.localWallpaper(cache: cache, session: session, preview: true)
             return try await preview.playableAsset()
         }
@@ -122,6 +117,7 @@ struct LibraryView: View {
     @StateObject private var animeLibrary = AnimeLibrary()
     @State private var animeSelection: AnimeVideo?
     @State private var animeSearch = ""
+    @State private var animeSource = AnimeSource.catalog
     @State private var showAnimeFavorites = false
     @State private var showMoreAnimeSeries = false
     @State private var animeScrollID: Int?
@@ -188,8 +184,8 @@ struct LibraryView: View {
             .tint(app.activeDownloadID == nil ? nil : accent)
             .controlSize(.large)
             .help("查看下载进度")
-            Button { app.showAbout() } label: {
-                Label("关于", systemImage: "info.circle")
+            Button { app.showSettings() } label: {
+                Label("设置", systemImage: "gearshape")
                     .font(.system(size: 13, weight: .medium))
             }
             .controlSize(.large)
@@ -290,18 +286,23 @@ struct LibraryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 6) {
-                    let series = showMoreAnimeSeries ? AnimeSeries.popular[...] : AnimeSeries.popular.prefix(6)
-                    animeFilterGroup("热门番剧", terms: series.map(\.title))
+                    animeFilterGroup("热门番剧", terms: AnimeSeries.featured.map(\.title))
                     Button {
                         showMoreAnimeSeries.toggle()
                     } label: {
-                        Label(showMoreAnimeSeries ? "收起番剧" : "展开更多番剧",
-                              systemImage: showMoreAnimeSeries ? "chevron.up" : "chevron.down")
+                        Label("展开更多番剧", systemImage: "chevron.right")
                             .font(.caption.weight(.medium))
                             .frame(maxWidth: .infinity).frame(height: 27)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain).foregroundStyle(accent)
+                    .popover(isPresented: $showMoreAnimeSeries, arrowEdge: .trailing) {
+                        AnimeSeriesPicker(selected: AnimeQuery(animeSearch).series) { series in
+                            animeSearch = series.title
+                            animeSelection = nil
+                            showMoreAnimeSeries = false
+                        }
+                    }
                 }
                 animeFilterGroup("题材与游戏", terms: AnimeQuery.suggestions)
             }
@@ -341,7 +342,8 @@ struct LibraryView: View {
                 details(.anime(video))
             }
         } else {
-            AnimeGallery(library: animeLibrary, search: $animeSearch, showsFavorites: $showAnimeFavorites, scrollID: $animeScrollID) {
+            AnimeGallery(library: animeLibrary, search: $animeSearch, showsFavorites: $showAnimeFavorites,
+                         scrollID: $animeScrollID, source: $animeSource, startDownload: app.startSourceDownload) {
                 animeSelection = $0
             }
         }
@@ -379,7 +381,7 @@ struct LibraryView: View {
             let width = geometry.size.width - 48
             let height = min(width * 9 / 16, geometry.size.height - 177)
             VStack(alignment: .leading, spacing: 13) {
-                MaterialPreview(item: item, cache: app.cache, visible: app.libraryIsVisible, fullSizeAvailable: hasFullSize(item))
+                MaterialPreview(item: item, cache: app.cache, visible: app.libraryIsVisible, downloaded: app.existingDownload(of: item))
                     .id(item.id)
                     .frame(width: width, height: height)
                     .clipShape(.rect(cornerRadius: 13))
@@ -455,8 +457,7 @@ struct LibraryView: View {
     }
 
     private func hasFullSize(_ item: LibraryItem) -> Bool {
-        guard let original = item.cachedOriginal(in: app.cache) else { return true }
-        return FileManager.default.fileExists(atPath: original.url.path)
+        item.category == .local || app.existingDownload(of: item) != nil
     }
 
     private func applyButton(_ item: LibraryItem) -> some View {
@@ -477,6 +478,49 @@ struct LibraryView: View {
     }
 }
 
+private struct AnimeSeriesPicker: View {
+    let selected: AnimeSeries?
+    let select: (AnimeSeries) -> Void
+    @State private var search = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("番剧").font(.title3.weight(.semibold))
+                Spacer()
+                Text("\(AnimeSeries.directory.count) 部").font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("查找番剧", text: $search).textFieldStyle(.roundedBorder)
+            ScrollView {
+                let matches = AnimeSeries.directory.filter { $0.matchesName(search.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                if matches.isEmpty {
+                    ContentUnavailableView("没有匹配的番剧", systemImage: "magnifyingglass")
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 7) {
+                        ForEach(matches, id: \.title) { series in
+                            Button { select(series) } label: {
+                                Text(series.title).font(.system(size: 12))
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: .infinity).frame(height: 36)
+                                    .padding(.horizontal, 4)
+                                    .background(series == selected ? accent.opacity(0.17) : .white.opacity(0.055),
+                                                in: .rect(cornerRadius: 7))
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(series == selected ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 465, height: 440)
+        .background(sidebarBase)
+    }
+}
+
 private extension CGSize {
     var pixelLabel: String { "\(Int(width.rounded()))×\(Int(height.rounded()))" }
 }
@@ -485,7 +529,7 @@ private struct MaterialPreview: View {
     let item: LibraryItem
     let cache: URL
     let visible: Bool
-    let fullSizeAvailable: Bool
+    let downloaded: Wallpaper?
     @State private var player: AVQueuePlayer?
     @State private var looper: AVPlayerLooper?
     @State private var failed = false
@@ -496,7 +540,7 @@ private struct MaterialPreview: View {
     private struct Request: Equatable {
         let plays: Bool
         let attempt: Int
-        let fullSizeAvailable: Bool
+        let downloaded: Wallpaper?
     }
 
     var body: some View {
@@ -536,7 +580,7 @@ private struct MaterialPreview: View {
                     .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 5)).padding(10)
             }
         }
-        .task(id: Request(plays: visible && showsVideo, attempt: attempt, fullSizeAvailable: fullSizeAvailable)) {
+        .task(id: Request(plays: visible && showsVideo, attempt: attempt, downloaded: downloaded)) {
             player?.pause()
             player = nil
             looper = nil
@@ -544,7 +588,7 @@ private struct MaterialPreview: View {
             previewSize = nil
             guard visible && showsVideo else { return }
             do {
-                let asset = try await item.previewAsset(cache: cache)
+                let asset = try await item.previewAsset(cache: cache, downloaded: downloaded)
                 let size = try await asset.displayVideoSize()
                 try Task.checkCancellation()
                 let preview = AVQueuePlayer()

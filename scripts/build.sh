@@ -31,8 +31,8 @@ rm -r "$iconset"
 xcrun swiftc -swift-version 6 -warnings-as-errors -O -parse-as-library \
   -target "$arch-apple-macos14.0" -module-cache-path "$build/swift-cache" \
   "$root/Main.swift" "$root/Wallpaper.swift" "$root/Library.swift" "$root/ReleaseUpdater.swift" \
-  "$root/AnimeCatalog.swift" "$root/AnimeGallery.swift" \
-  "$root/ThumbnailCache.swift" "$root/AuxiliaryViews.swift" \
+  "$root/AnimeCatalog.swift" "$root/AnimeSeriesDirectory.swift" "$root/AnimeGallery.swift" \
+  "$root/ThumbnailCache.swift" "$root/AuxiliaryViews.swift" "$root/SettingsView.swift" "$root/WallpaperSourceBrowser.swift" \
   -o "$staged_app/Contents/MacOS/$executable"
 
 if [[ -n "${WALLPAPER_SIGNING_IDENTITY:-}" ]]; then

@@ -1,10 +1,13 @@
 import SwiftUI
+import WebKit
 
 struct AnimeGallery: View {
     @ObservedObject var library: AnimeLibrary
     @Binding var search: String
     @Binding var showsFavorites: Bool
     @Binding var scrollID: Int?
+    @Binding var source: AnimeSource
+    let startDownload: (WKDownload, AnimeSource) -> Void
     let onSelect: (AnimeVideo) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 158, maximum: 280), spacing: 14, alignment: .top)]
@@ -30,18 +33,21 @@ struct AnimeGallery: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             controls
-            gallery
+            if usesNativeGallery {
+                gallery
+            } else {
+                WallpaperSourceBrowser(source: source, query: query, startDownload: startDownload).id(source)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: BrowseQuery(query: query, favorites: showsFavorites)) {
-            guard !showsFavorites else { return }
-            do {
-                let query = self.query
-                if query != AnimeQuery("") { try await Task.sleep(for: .milliseconds(280)) }
-                await library.open(query)
-            } catch { return }
+        .task(id: BrowseQuery(query: query, favorites: showsFavorites, source: source)) {
+            guard !showsFavorites && usesNativeGallery else { return }
+            let query = self.query
+            await library.open(query, debounce: query == AnimeQuery("") ? .zero : .milliseconds(280))
         }
     }
+
+    private var usesNativeGallery: Bool { showsFavorites || source == .catalog }
 
     private var gallery: some View {
         ScrollViewReader { proxy in
@@ -128,15 +134,25 @@ struct AnimeGallery: View {
             }
             .font(.system(size: 13)).padding(9)
             .background(Color.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 8))
+            Picker("素材来源", selection: $source) {
+                ForEach(AnimeSource.allCases) { item in Text(item.rawValue).tag(item) }
+            }
+            .pickerStyle(.menu).controlSize(.small).fixedSize()
+            .onChange(of: source) { showsFavorites = false }
         }
         .padding(.horizontal, 24).padding(.vertical, 16)
     }
 
     private var status: String {
         if showsFavorites { return "\(visibleItems.count) 个收藏" }
+        if !usesNativeGallery { return "在应用内浏览 \(source.rawValue)" }
         if searchFailed { return "搜索失败" }
         if isSearching { return search.isEmpty ? "正在载入图库…" : "正在搜索…" }
         guard let results else { return "" }
+        if library.requestedQuery == query {
+            if library.loadingPage == 1 { return "\(results.items.count) 个素材 · 后台更新中…" }
+            if library.failedPage == 1 { return "\(results.items.count) 个素材 · 更新失败" }
+        }
         return results.nextPage != nil && results.total > results.items.count
             ? "已载入 \(results.items.count) · 来源目录 \(results.total)"
             : "\(results.items.count) 个素材"
@@ -170,12 +186,13 @@ struct AnimeGallery: View {
 
     @ViewBuilder private var pagination: some View {
         if !showsFavorites && results?.nextPage != nil {
-            if library.isLoading && library.requestedQuery == query {
+            if library.loadingPage == results?.nextPage && library.requestedQuery == query {
                 ProgressView().controlSize(.small).accessibilityLabel("正在载入更多素材")
             } else {
-                Button(library.failed && library.requestedQuery == query ? "重试加载更多" : "加载更多") {
+                Button(library.failedPage == results?.nextPage && library.requestedQuery == query ? "重试加载更多" : "加载更多") {
                     Task { await library.loadMore(query) }
                 }
+                .disabled(library.isLoading && library.requestedQuery == query)
                 .controlSize(.large)
             }
         }
@@ -184,6 +201,7 @@ struct AnimeGallery: View {
     private struct BrowseQuery: Equatable {
         let query: AnimeQuery
         let favorites: Bool
+        let source: AnimeSource
     }
 }
 
