@@ -200,10 +200,14 @@ final class WallpaperBrowserDownloads: NSObject, WKDownloadDelegate {
     }
 
     private let center: DownloadCenter
+    private let completed: () -> Void
     private var active: [ObjectIdentifier: Active] = [:]
     private let supportedExtensions: Set<String> = ["mp4", "m4v", "mov", "zip"]
 
-    init(center: DownloadCenter) { self.center = center }
+    init(center: DownloadCenter, completed: @escaping () -> Void) {
+        self.center = center
+        self.completed = completed
+    }
 
     func start(_ download: WKDownload, from source: AnimeSource, directory: URL) {
         let record = center.begin(source.rawValue)
@@ -284,5 +288,6 @@ final class WallpaperBrowserDownloads: NSObject, WKDownloadDelegate {
         item.progressTask?.cancel()
         if let staging = item.stagedFile { try? FileManager.default.removeItem(at: staging) }
         center.finish(item.id, as: status, finalBytes: bytes, file: file)
+        if status == .completed { completed() }
     }
 }

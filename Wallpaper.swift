@@ -84,117 +84,6 @@ extension AVURLAsset {
     }
 }
 
-enum WallpaperFraming: String, CaseIterable, Identifiable {
-    case fit = "完整显示"
-    case fill = "填满屏幕"
-    case original = "原始像素"
-
-    var id: Self { self }
-
-    func scaleFactor(screenPixels: CGSize, videoPixels: CGSize) -> CGFloat {
-        let horizontal = screenPixels.width / videoPixels.width
-        let vertical = screenPixels.height / videoPixels.height
-        return switch self {
-        case .fit: min(horizontal, vertical)
-        case .fill: max(horizontal, vertical)
-        case .original: min(1, horizontal, vertical)
-        }
-    }
-
-    func playerFrame(in bounds: CGRect, videoPixels: CGSize, backingScale: CGFloat) -> CGRect {
-        guard self == .original else { return bounds }
-        let screenPixels = CGSize(width: bounds.width * backingScale, height: bounds.height * backingScale)
-        let factor = scaleFactor(screenPixels: screenPixels, videoPixels: videoPixels)
-        let width = (videoPixels.width * factor).rounded(.down) / backingScale
-        let height = (videoPixels.height * factor).rounded(.down) / backingScale
-        let x = ((bounds.midX - width / 2) * backingScale).rounded() / backingScale
-        let y = ((bounds.midY - height / 2) * backingScale).rounded() / backingScale
-        return CGRect(x: x, y: y, width: width, height: height)
-    }
-}
-
-@MainActor
-private final class PlayerView: NSView {
-    let videoLayer: AVPlayerLayer
-    private let videoSize: CGSize
-    private let initialScale: CGFloat
-    var framing: WallpaperFraming { didSet { updateVideoGeometry() } }
-
-    init(player: AVPlayer, videoSize: CGSize, scale: CGFloat, framing: WallpaperFraming) {
-        videoLayer = AVPlayerLayer(player: player)
-        self.videoSize = videoSize
-        initialScale = scale
-        self.framing = framing
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
-        layer?.masksToBounds = true
-        layer?.addSublayer(videoLayer)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-    override func layout() {
-        super.layout()
-        updateVideoGeometry()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateVideoGeometry()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        updateVideoGeometry()
-    }
-
-    private func updateVideoGeometry() {
-        let scale = window?.backingScaleFactor ?? initialScale
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        videoLayer.contentsScale = scale
-        videoLayer.videoGravity = framing == .fill ? .resizeAspectFill : .resizeAspect
-        videoLayer.frame = framing.playerFrame(in: bounds, videoPixels: videoSize, backingScale: scale)
-        CATransaction.commit()
-    }
-}
-
-@MainActor
-final class DesktopPlayback {
-    let window: NSWindow
-    let player = AVQueuePlayer()
-    let looper: AVPlayerLooper
-    private let playerView: PlayerView
-
-    init(screen: NSScreen, asset: AVURLAsset, videoSize: CGSize, framing: WallpaperFraming) {
-        player.isMuted = true
-        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(asset: asset))
-        playerView = PlayerView(player: player, videoSize: videoSize, scale: screen.backingScaleFactor, framing: framing)
-
-        window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.setFrame(screen.frame, display: false)
-        window.backgroundColor = .black
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.hidesOnDeactivate = false
-        window.isExcludedFromWindowsMenu = true
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) - 1)
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        window.contentView = playerView
-    }
-
-    func setFraming(_ framing: WallpaperFraming) {
-        playerView.framing = framing
-    }
-
-    func close() {
-        player.pause()
-        window.orderOut(nil)
-    }
-}
-
 enum LibraryCategory: String, CaseIterable, Identifiable {
     case all = "全部"
     case anime = "二次元 4K"
@@ -286,12 +175,9 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     private var libraryWindow: NSWindow?
     private var downloadsWindow: NSWindow?
     private var settingsWindow: NSWindow?
-    private var playback: [DesktopPlayback] = []
-    private var asset: AVURLAsset?
-    private var videoSize: CGSize?
     private var request: Task<Void, Never>?
-    private var displaysAreAwake = true
     private let defaults: UserDefaults
+    private let agent: WallpaperAgentController
     @Published private(set) var currentWallpaper: Wallpaper?
     @Published private(set) var loadingTitle: String?
     @Published private(set) var activeDownloadID: UUID?
@@ -305,16 +191,19 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         didSet {
             guard framing != oldValue else { return }
             defaults.set(framing.rawValue, forKey: "wallpaperFraming")
-            playback.forEach { $0.setFraming(framing) }
+            updateAgent(framing: framing, paused: isPaused)
         }
     }
     @Published var previewSelection: LibraryItem?
     @Published var playbackError: String?
     @Published private(set) var downloadDirectory: URL
+    @Published private(set) var downloadRevision = 0
     private var previousDownloadDirectories: [URL]
     let updater = ReleaseUpdater()
     let downloads = DownloadCenter()
-    private lazy var browserDownloads = WallpaperBrowserDownloads(center: downloads)
+    private lazy var browserDownloads = WallpaperBrowserDownloads(center: downloads) { [weak self] in
+        self?.downloadRevision += 1
+    }
 
     let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("local.codex.desktopwallpaper/ESA-Hubble", isDirectory: true)
@@ -333,8 +222,9 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         return items.first
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, agent: WallpaperAgentController = WallpaperAgentController()) {
         self.defaults = defaults
+        self.agent = agent
         downloadDirectory = defaults.string(forKey: "downloadDirectory").map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? Self.defaultDownloadDirectory
         previousDownloadDirectories = (defaults.stringArray(forKey: "previousDownloadDirectories") ?? [])
@@ -344,11 +234,18 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
             let url = URL(fileURLWithPath: $0)
             return Wallpaper(title: url.deletingPathExtension().lastPathComponent, url: url)
         }
+        if let active = agent.current, FileManager.default.fileExists(atPath: active.file.path) {
+            currentWallpaper = Wallpaper(title: active.title, url: active.file)
+            isPaused = active.paused
+        }
         framing = defaults.string(forKey: "wallpaperFraming").flatMap(WallpaperFraming.init(rawValue:)) ?? .fit
         refreshScreenSize()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
+        do { try agent.ensureRunning() }
+        catch { playbackError = "无法启动壁纸播放进程。\n\(error.localizedDescription)" }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "play.rectangle", accessibilityDescription: Self.displayName)
         item.button?.toolTip = Self.displayName
@@ -358,17 +255,35 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         statusItem = item
 
         let windows = NotificationCenter.default
-        windows.addObserver(self, selector: #selector(rebuildDesktop), name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        let workspace = NSWorkspace.shared.notificationCenter
-        workspace.addObserver(self, selector: #selector(displaysDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(displaysDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        windows.addObserver(self, selector: #selector(refreshScreenSize), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         showLibrary()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelRequest()
         browserDownloads.cancelAll()
-        playback.forEach { $0.close() }
+    }
+
+    private func installMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let application = NSMenu(title: Self.displayName)
+        appItem.submenu = application
+        main.addItem(appItem)
+        add("设置…", action: #selector(openSettings), to: application).keyEquivalent = ","
+        application.addItem(.separator())
+        add("退出 \(Self.displayName)", action: #selector(quit), to: application).keyEquivalent = "q"
+
+        let edit = NSMenu(title: "编辑")
+        let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+        main.addItem(editItem)
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        NSApp.mainMenu = main
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -403,9 +318,10 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
 
     func showDownloads(activate: Bool = true) {
         if downloadsWindow == nil {
-            let view = DownloadsView(center: downloads) { [weak self] id in self?.cancelDownload(id) }
-            downloadsWindow = auxiliaryWindow("下载", width: 520, height: 360, content: view, resizable: true)
+            let view = DownloadsView(center: downloads, app: self) { [weak self] id in self?.cancelDownload(id) }
+            downloadsWindow = auxiliaryWindow("下载", width: 585, height: 405, content: view, resizable: true)
         }
+        downloadRevision += 1
         if activate {
             NSApp.activate()
             downloadsWindow?.makeKeyAndOrderFront(nil)
@@ -413,7 +329,8 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func startSourceDownload(_ download: WKDownload, source: AnimeSource) {
-        browserDownloads.start(download, from: source, directory: downloadDirectory)
+        let directory = downloadDirectory.appendingPathComponent(source.rawValue, isDirectory: true)
+        browserDownloads.start(download, from: source, directory: directory)
     }
 
     private func cancelDownload(_ id: UUID) {
@@ -499,12 +416,38 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func existingDownload(of item: LibraryItem) -> Wallpaper? {
-        for directory in [downloadDirectory] + previousDownloadDirectories + [cache] {
+        for directory in downloadRoots {
             if let original = item.cachedOriginal(in: directory), FileManager.default.fileExists(atPath: original.url.path) {
                 return original
             }
         }
         return nil
+    }
+
+    private var downloadRoots: [URL] { [downloadDirectory] + previousDownloadDirectories + [cache, Self.defaultDownloadDirectory] }
+
+    func downloadedWallpapers() async -> [DownloadedWallpaper] {
+        let roots = downloadRoots
+        let imported = Set(imports.map { $0.url.standardizedFileURL.path })
+        return await Task.detached(priority: .utility) {
+            DownloadedWallpaper.scan(roots: roots, excluding: imported)
+        }.value
+    }
+
+    func isWallpaperInUse(_ file: URL) -> Bool {
+        let selected = agent.current?.file ?? currentWallpaper?.url
+        return selected?.standardizedFileURL.path == file.standardizedFileURL.path
+    }
+
+    func trashDownload(_ item: DownloadedWallpaper) throws {
+        guard !isWallpaperInUse(item.file) else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "请先恢复系统壁纸或切换到其他素材。"])
+        }
+        let values = try item.file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
+        try FileManager.default.trashItem(at: item.file, resultingItemURL: nil)
+        downloads.forgetFile(item.file)
+        downloadRevision += 1
     }
 
     func changeDownloadDirectory(to directory: URL) {
@@ -514,6 +457,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         defaults.set(previousDownloadDirectories.map(\.path), forKey: "previousDownloadDirectories")
         defaults.set(directory.path, forKey: "downloadDirectory")
         downloadDirectory = directory
+        downloadRevision += 1
     }
 
     func openVideo() {
@@ -558,11 +502,9 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
                 let size = try await asset.displayVideoSize()
                 try Task.checkCancellation()
                 guard let self else { return }
+                try self.agent.apply(file: wallpaper.url, title: wallpaper.title, size: size, framing: self.framing)
                 self.currentWallpaper = wallpaper
-                self.asset = asset
-                self.videoSize = size
                 self.isPaused = false
-                self.rebuildDesktop()
                 let bytes = (try? wallpaper.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
                 self.endRequest(.completed, finalBytes: bytes, file: wallpaper.url)
             } catch {
@@ -579,62 +521,41 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     private func endRequest(_ status: DownloadCenter.Status, finalBytes: Int64? = nil, file: URL? = nil) {
-        if let id = activeDownloadID { downloads.finish(id, as: status, finalBytes: finalBytes, file: file) }
+        if let id = activeDownloadID {
+            downloads.finish(id, as: status, finalBytes: finalBytes, file: file)
+            downloadRevision += 1
+        }
         activeDownloadID = nil
         request = nil
         loadingTitle = nil
     }
 
-    @objc private func rebuildDesktop() {
-        refreshScreenSize()
-        playback.forEach { $0.close() }
-        playback = []
-        guard let asset, let videoSize else { return }
-        playback = NSScreen.screens.map { DesktopPlayback(screen: $0, asset: asset, videoSize: videoSize, framing: framing) }
-        playback.forEach { $0.window.orderFrontRegardless() }
-        syncPlayback()
-    }
-
-    private func refreshScreenSize() {
+    @objc private func refreshScreenSize() {
         guard let screen = NSScreen.screens.first else { return }
         screenPixelSize = CGSize(width: screen.frame.width * screen.backingScaleFactor,
                                  height: screen.frame.height * screen.backingScaleFactor)
     }
 
-    @objc private func displaysDidSleep() {
-        displaysAreAwake = false
-        syncPlayback()
-    }
-
-    @objc private func displaysDidWake() {
-        displaysAreAwake = true
-        syncPlayback()
-    }
-
     @objc func togglePause() {
         isPaused.toggle()
-        syncPlayback()
+        updateAgent(framing: framing, paused: isPaused)
     }
 
-    private func syncPlayback() {
-        for surface in playback {
-            if displaysAreAwake && !isPaused {
-                surface.player.play()
-            } else {
-                surface.player.pause()
-            }
-        }
+    private func updateAgent(framing: WallpaperFraming, paused: Bool) {
+        do { try agent.update(framing: framing, paused: paused) }
+        catch { playbackError = "无法更新动态壁纸。\n\(error.localizedDescription)" }
     }
 
     @objc func restoreSystemWallpaper() {
         cancelRequest()
-        currentWallpaper = nil
-        asset = nil
-        videoSize = nil
-        isPaused = false
-        playbackError = nil
-        playback.forEach { $0.close() }
-        playback.removeAll()
+        do {
+            try agent.stop()
+            currentWallpaper = nil
+            isPaused = false
+            playbackError = nil
+        } catch {
+            playbackError = "无法恢复系统壁纸。\n\(error.localizedDescription)"
+        }
     }
 
     @objc private func quit() { NSApp.terminate(nil) }

@@ -12,7 +12,9 @@
 
 素材详情显示原片和主屏的像素尺寸。桌面默认完整显示，也可选填满屏幕或原始像素。原始像素模式以屏幕像素为单位居中显示，较小的视频可以 1:1 播放。
 
-素材列表和详情共用缩略图缓存。选中素材先看静态缩略图，点击「播放视频」才加载视频预览。窗口顶部及菜单栏的「下载」可以查看本次运行的下载进度、取消任务和查看完成或失败状态。
+素材列表和详情共用缩略图缓存。选中素材先看静态缩略图，点击「播放视频」才加载视频预览。「下载 → 下载任务」显示进度和结果。「下载 → 已下载」可以查找、定位或将下载的壁纸移到废纸篓。
+
+可通过 Dock 右键或 ⌘Q 退出应用界面，已应用的动态壁纸会继续播放。点击「恢复系统壁纸」或卸载 Swayframe 可停止动态壁纸。正在桌面使用的文件需先切换壁纸或还原后再移除。
 
 ## 设置
 
@@ -26,10 +28,10 @@
 bash scripts/build.sh
 ```
 
-应用默认使用本机临时签名，构建也支持通过 `WALLPAPER_SIGNING_IDENTITY` 指定 Developer ID。发布时先更新 `Info.plist` 的版本及构建号，并提交到 GitHub。用对应版本的 tag 创建 GitHub Release，同时上传 `build` 内同版本的 DMG。以 v1.5.0 为例。
+应用默认使用本机临时签名，构建也支持通过 `WALLPAPER_SIGNING_IDENTITY` 指定 Developer ID。发布时先更新 `Info.plist` 的版本及构建号，并提交到 GitHub。用对应版本的 tag 创建 GitHub Release，同时上传 `build` 内同版本的 DMG。以 v1.6.0 为例。
 
 ```sh
-gh release create v1.5.0 build/Swayframe-1.5.0-arm64.dmg \
+gh release create v1.6.0 build/Swayframe-1.6.0-arm64.dmg \
   --repo Conlin-Git/Swayframe --target main \
-  --title 'Swayframe 1.5.0' --notes '新增设置、缓存和素材来源。'
+  --title 'Swayframe 1.6.0' --notes '新增下载管理和后台壁纸播放。'
 ```

@@ -157,40 +157,63 @@ final class DownloadCenter: ObservableObject {
         entries[index] = entry
         lastProgressUpdate[id] = nil
     }
+
+    func forgetFile(_ file: URL) {
+        for index in entries.indices where entries[index].file?.standardizedFileURL.path == file.standardizedFileURL.path {
+            entries[index].file = nil
+        }
+    }
 }
 
 struct DownloadsView: View {
+    private enum Tab: String, CaseIterable {
+        case transfers = "下载任务"
+        case saved = "已下载"
+    }
+
     @ObservedObject var center: DownloadCenter
+    @ObservedObject var app: WallpaperApp
     let cancel: (UUID) -> Void
+    @State private var tab = Tab.transfers
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Label("下载", systemImage: "arrow.down.to.line").font(.title2.weight(.semibold))
                 Spacer()
-                let active = center.entries.filter { $0.status == .running }.count
-                if active > 0 { Text("\(active) 项进行中").foregroundStyle(.secondary).font(.callout) }
+                Picker("下载", selection: $tab) {
+                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
             }
             .padding(20)
             Rectangle().fill(panelSeparator).frame(height: 1)
-            if center.entries.isEmpty {
-                ContentUnavailableView("暂无下载任务", systemImage: "arrow.down.to.line",
-                                       description: Text("选择「下载 4K 并应用」后，进度会显示在这里。"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if tab == .saved {
+                DownloadedWallpapersView(app: app)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(center.entries) { entry in
-                            row(entry)
-                            Rectangle().fill(panelSeparator).frame(height: 1).padding(.horizontal, 18)
-                        }
-                    }
-                }
+                taskList
             }
         }
         .frame(minWidth: 440, minHeight: 280)
         .background(panelBackground)
         .tint(panelAccent)
+    }
+
+    @ViewBuilder private var taskList: some View {
+        if center.entries.isEmpty {
+            ContentUnavailableView("暂无下载任务", systemImage: "arrow.down.to.line",
+                                   description: Text("选择「下载 4K 并应用」后，进度会显示在这里。"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(center.entries) { entry in
+                        row(entry)
+                        Rectangle().fill(panelSeparator).frame(height: 1).padding(.horizontal, 18)
+                    }
+                }
+            }
+        }
     }
 
     private func row(_ entry: DownloadCenter.Entry) -> some View {

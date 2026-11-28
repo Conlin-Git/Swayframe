@@ -286,6 +286,20 @@ actor AnimeSearchCache {
         return page
     }
 
+    func titles(for ids: Set<Int>) -> [Int: String] {
+        guard !ids.isEmpty,
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil,
+                                                                       options: .skipsHiddenFiles) else { return [:] }
+        var titles: [Int: String] = [:]
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let page = try? JSONDecoder().decode(AnimeCatalog.Page.self, from: data) else { continue }
+            for item in page.items where ids.contains(item.id) { titles[item.id] = item.title }
+            if titles.count == ids.count { break }
+        }
+        return titles
+    }
+
     func store(_ page: AnimeCatalog.Page, for query: AnimeQuery) {
         let manager = FileManager.default
         guard let data = try? JSONEncoder().encode(page), data.count <= 256 * 1024 else { return }
