@@ -104,7 +104,7 @@ struct AnimeSeries: Equatable, Sendable {
 }
 
 struct AnimeQuery: Equatable, Sendable {
-    let category: LibraryCategory
+    let category: LibraryCategory?
     let series: AnimeSeries?
     let keywords: String
     private(set) var source: AnimeSource
@@ -120,19 +120,21 @@ struct AnimeQuery: Equatable, Sendable {
         ([series.title] + series.aliases).map { (name: normalize($0), series: series) }
     }.sorted { $0.name.count > $1.name.count }
 
-    init(_ input: String, source: AnimeSource = .catalog, category: LibraryCategory = .anime) {
+    init(_ input: String, source: AnimeSource = .catalog, category: LibraryCategory? = .anime) {
         self.source = source
         self.category = category
         let text = Self.normalize(input)
-        guard category == .anime else {
+        if let category, category != .anime {
             series = nil
             keywords = text == Self.normalize(category.rawValue) ? "" : text
             return
         }
         let seriesName = Self.seriesNames.first { text == $0.name || text.hasPrefix($0.name + " ") }
-        series = seriesName?.series
+        series = category == nil ? nil : seriesName?.series
         let remainder = seriesName.map { text.dropFirst($0.name.count) } ?? text[...]
-        keywords = remainder.split(separator: " ").map { Self.translations[String($0)] ?? String($0) }.joined(separator: " ")
+        let tokens = remainder.split(separator: " ").map { Self.translations[String($0)] ?? String($0) }
+        let seriesKeyword = category == nil ? seriesName?.series.sourceName : nil
+        keywords = ([seriesKeyword].compactMap { $0 } + tokens).joined(separator: " ")
     }
 
     func forSource(_ source: AnimeSource) -> Self {
@@ -152,7 +154,7 @@ struct AnimeQuery: Equatable, Sendable {
             }
             if !hasSeries || !acceptsSeriesTitle(video.title) { return false }
         }
-        return keywords.split(separator: " ").allSatisfy { searchable.contains($0) }
+        return Self.normalize(keywords).split(separator: " ").allSatisfy { searchable.contains($0) }
     }
 
     func acceptsSeriesTitle(_ title: String) -> Bool {
@@ -168,6 +170,7 @@ struct AnimeQuery: Equatable, Sendable {
     }
 
     var cacheIdentity: String {
+        guard let category else { return "search|\(source.rawValue)|\(keywords)" }
         if category != .anime {
             let genre = "genre|\(category.rawValue)|\(keywords)"
             return source == .catalog ? genre : "\(source.rawValue)|\(genre)"
@@ -196,6 +199,12 @@ enum AnimeCatalog {
         let items: [AnimeVideo]
         let total: Int
         let next: Int?
+
+        func matchingWebSearch(_ query: AnimeQuery) -> Self {
+            guard query.source != .catalog, !query.keywords.isEmpty else { return self }
+            let matched = items.filter(query.matches)
+            return Self(items: matched, total: matched.count, next: next)
+        }
     }
 
     private struct Post: Decodable {
@@ -229,12 +238,14 @@ enum AnimeCatalog {
 
     static func fetch(query: AnimeQuery, page: Int, session: URLSession = .shared) async throws -> Page {
         if query.source != .catalog { return try await ExternalAnimeCatalog.fetch(query: query, page: page) }
-        guard let term = query.category.catalogTerm else { throw WallpaperError.sourceUnavailable }
-        var categories = query.category == .mmd ? [] : [70] // 4K directory
+        let term = query.category?.catalogTerm
+        guard term != nil || (query.category == nil && !query.keywords.isEmpty) else { throw WallpaperError.sourceUnavailable }
+        var categories = query.category == nil || query.category == .mmd ? [] : [70] // 4K directory
         var tags = query.series?.tags ?? []
         var excludedCategories: [Int] = []
         var excludedTags: [Int] = []
         switch term {
+        case nil: break
         case let .category(id): categories.insert(id, at: 0)
         case let .tags(ids): tags = ids
         case .unclassified:
@@ -269,11 +280,25 @@ enum AnimeCatalog {
                   Set(excludedTags).isDisjoint(with: post.tags ?? []),
                   categories.allSatisfy(post.categories.contains),
                   tags.isEmpty || !Set(tags).isDisjoint(with: post.tags ?? []) else { return nil }
-            return makeVideo(post, category: query.category)
+            let category = query.category ?? categoryForSearchResult(post)
+            return makeVideo(post, category: category)
         }.filter { query.acceptsSeriesTitle($0.title) }
         let total = response.value(forHTTPHeaderField: "X-WP-Total").flatMap(Int.init) ?? items.count
         let pages = response.value(forHTTPHeaderField: "X-WP-TotalPages").flatMap(Int.init) ?? page
         return Page(items: items, total: total, next: page < pages ? page + 1 : nil)
+    }
+
+    private static func categoryForSearchResult(_ post: Post) -> LibraryCategory {
+        func matches(_ genre: LibraryCategory) -> Bool {
+            switch genre.catalogTerm {
+            case let .category(id): post.categories.contains(id)
+            case let .tags(ids): !Set(ids).isDisjoint(with: post.tags ?? [])
+            case .unclassified, nil: false
+            }
+        }
+        // MMD originals use a separate cache directory, including posts with multiple genres.
+        if !post.categories.contains(70), matches(.mmd) { return .mmd }
+        return LibraryCategory.genres.first(where: matches) ?? .unspecified
     }
 
     private static func makeVideo(_ post: Post, category: LibraryCategory) -> AnimeVideo? {
@@ -358,7 +383,7 @@ actor AnimeSearchCache {
         guard let data = try? Data(contentsOf: destination),
               let page = try? JSONDecoder().decode(AnimeCatalog.Page.self, from: data) else { return nil }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
-        return page
+        return page.matchingWebSearch(query)
     }
 
     func titles(for ids: Set<Int>) -> [Int: String] {
@@ -426,7 +451,6 @@ final class AnimeLibrary: ObservableObject {
     }
 
     @Published private(set) var results: Results?
-    @Published private(set) var favorites: [AnimeVideo]
     @Published private(set) var loadingPage: CatalogPagePosition?
     @Published private(set) var failedPage: CatalogPagePosition?
     private(set) var requestedQuery: AnimeQuery?
@@ -441,8 +465,6 @@ final class AnimeLibrary: ObservableObject {
          }) {
         self.cache = cache
         self.fetch = fetch
-        let data = UserDefaults.standard.data(forKey: "animeFavorites") ?? Data()
-        favorites = (try? JSONDecoder().decode([AnimeVideo].self, from: data)) ?? []
     }
 
     func open(_ query: AnimeQuery, debounce: Duration = .zero) async {
@@ -472,7 +494,7 @@ final class AnimeLibrary: ObservableObject {
             if debounce > .zero { try await Task.sleep(for: debounce) }
             try Task.checkCancellation()
             let sourceQuery = query.forSource(page.source)
-            let result = try await fetch(sourceQuery, page.number)
+            let result = try await fetch(sourceQuery, page.number).matchingWebSearch(sourceQuery)
             try Task.checkCancellation()
             guard generation == request else { return }
             let next = page.following(result.next)
@@ -490,13 +512,5 @@ final class AnimeLibrary: ObservableObject {
         } catch {
             if generation == request && !Task.isCancelled { failedPage = page }
         }
-    }
-
-    func isFavorite(_ item: AnimeVideo) -> Bool { favorites.contains { $0.id == item.id } }
-
-    func toggleFavorite(_ item: AnimeVideo) {
-        if isFavorite(item) { favorites.removeAll { $0.id == item.id } }
-        else { favorites.insert(item, at: 0) }
-        if let data = try? JSONEncoder().encode(favorites) { UserDefaults.standard.set(data, forKey: "animeFavorites") }
     }
 }

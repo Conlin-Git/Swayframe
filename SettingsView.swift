@@ -101,6 +101,21 @@ struct WallpaperSettingsView: View {
             }
             Button("打开系统登录项…", action: SMAppService.openSystemSettingsLoginItems)
                 .actionPointer()
+            Divider()
+            Button("恢复系统壁纸", action: app.restoreSystemWallpaper)
+                .actionPointer()
+                .disabled(!app.canRestoreSystemWallpaper)
+            Divider()
+            Text("屏幕保护程序").font(.headline)
+            Text("选择 Swayframe 后，屏保将静音循环播放当前桌面视频，并跟随壁纸切换。")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("安装并选择屏幕保护程序…") {
+                Task {
+                    do { try await app.configureScreenSaver() }
+                    catch { failure = error.localizedDescription }
+                }
+            }
+            .actionPointer()
         }
     }
 

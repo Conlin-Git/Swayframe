@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.codex.desktopwallpaper.saver</string>
+    <key>CFBundleName</key><string>Swayframe</string>
+    <key>CFBundleExecutable</key><string>SwayframeSaver</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>NSPrincipalClass</key><string>SwayframeScreenSaverView</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+</dict></plist>

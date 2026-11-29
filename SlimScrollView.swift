@@ -87,10 +87,8 @@ private final class SlimScroller: NSScroller {
         let height = document.bounds.height
         let travel = height - visible.height
         let hidden = travel <= 0.5 || visible.height <= 0
-        if isHidden != hidden {
-            isHidden = hidden
-            isEnabled = !hidden
-        }
+        if isHidden != hidden { isHidden = hidden }
+        if isEnabled == hidden { isEnabled = !hidden }
         guard !hidden else { return }
         let oldKnob = capsule
         let proportion = min(1, visible.height / height)

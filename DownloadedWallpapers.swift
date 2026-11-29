@@ -152,7 +152,7 @@ struct DownloadedWallpapersView: View {
 
     private func trash(_ item: DownloadedWallpaper) {
         do {
-            try app.trashDownload(item)
+            try app.trashMaterial(at: item.file)
             entries.removeAll { $0.id == item.id }
         } catch {
             self.error = error.localizedDescription

@@ -1,0 +1,20 @@
+{
+  "fill": { "solid": "srgb:1.00,1.00,1.00,1.00" },
+  "groups": [
+    {
+      "name": "Artwork",
+      "layers": [
+        {
+          "name": "Artwork",
+          "image-name": "Artwork.png",
+          "position": { "scale": 1.0, "translation-in-points": [0, 0] },
+          "glass": false
+        }
+      ],
+      "shadow": { "kind": "none", "opacity": 0 },
+      "specular": false,
+      "translucency": { "enabled": false, "value": 0 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

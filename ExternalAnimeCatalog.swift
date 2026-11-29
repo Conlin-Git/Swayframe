@@ -66,7 +66,7 @@ enum AnimeSource: String, Codable, CaseIterable, Identifiable, Sendable {
         address.scheme = "https"
         address.host = host
         let suffix = number == 1 ? "" : "page/\(number)/"
-        let search = [query.category.externalSearchTerm, query.sourceText].filter { !$0.isEmpty }.joined(separator: " ")
+        let search = [query.category?.externalSearchTerm ?? "", query.sourceText].filter { !$0.isEmpty }.joined(separator: " ")
         if search.isEmpty {
             address.path = "/category/anime/" + suffix
         } else {
@@ -114,7 +114,7 @@ enum ExternalAnimeCatalog {
             let image = item.image.flatMap { URL(string: $0) }.flatMap { source.contains($0) ? $0 : nil }
             return AnimeVideo(id: source.idOffset + item.id, title: title, sourceURL: link,
                               previewURL: nil, downloadURL: nil, thumbnailURL: image, fallbackThumbnailURL: nil,
-                              tags: nil, origin: source, catalogCategory: query.category)
+                              tags: nil, origin: source, catalogCategory: query.category ?? .unspecified)
         }
         return AnimeCatalog.Page(items: items, total: items.count, next: result.hasNext ? page + 1 : nil)
     }
@@ -184,7 +184,8 @@ enum ExternalAnimeCatalog {
             return #"""
             (() => {
               const entries = [...document.querySelectorAll('article.entry-tpl-grid.post')];
-              if (!entries.length && !document.querySelector('body.search-no-results')) return null;
+              if (document.querySelector('body.search-no-results, main .no-results')) return JSON.stringify({items: [], hasNext: false});
+              if (!entries.length) return null;
               const items = entries.filter(e => \#(categoryFilter)e.classList.contains('resolutions-3840x2160'))
                 .map(e => {
                   const a = e.querySelector('.entry-title a');
@@ -201,7 +202,8 @@ enum ExternalAnimeCatalog {
         return #"""
         (() => {
           const entries = [...document.querySelectorAll('a.post[id^="post-"]')];
-          if (!entries.length && !document.querySelector('body.search-no-results, .no-results')) return null;
+          if (document.querySelector('body.search-no-results, .no-results')) return JSON.stringify({items: [], hasNext: false});
+          if (!entries.length) return null;
           const items = entries.filter(e => \#(categoryFilter)e.classList.contains('category-4k-3840x2160'))
             .map(e => {
               const image = (e.style.backgroundImage || '').match(/^url\(["']?(.*?)["']?\)$/)?.[1];

@@ -3,16 +3,16 @@ import AVKit
 import SwiftUI
 import WebKit
 
-enum LibraryItem: Equatable, Identifiable {
+enum LibraryItem: Codable, Equatable, Identifiable {
     case local(Wallpaper)
     case online(OnlineVideo)
     case anime(AnimeVideo)
 
     var id: String {
         switch self {
-        case let .local(wallpaper): wallpaper.url.absoluteString
+        case let .local(wallpaper): wallpaper.url.standardizedFileURL.absoluteString
         case let .online(video): "\(video.provider.rawValue)-\(video.id)"
-        case let .anime(video): "anime-\(video.id)"
+        case let .anime(video): "anime-\(video.originalFolder)-\(video.id)"
         }
     }
 
@@ -58,8 +58,8 @@ enum LibraryItem: Equatable, Identifiable {
     }
 
     func matches(category: LibraryCategory, query: String) -> Bool {
-        guard category == self.category else { return false }
-        return query.isEmpty || [title, self.category.rawValue, subtitle].contains { $0.localizedStandardContains(query) }
+        if query.isEmpty { return category == self.category }
+        return [title, self.category.rawValue, subtitle].contains { $0.localizedStandardContains(query) }
     }
 
     var knownPixelSize: CGSize? {
@@ -99,10 +99,13 @@ struct LibraryView: View {
     @ObservedObject var app: WallpaperApp
     @StateObject private var library: AnimeLibrary
     @State private var importedSize: (id: String, pixels: CGSize)?
+    @State private var materialForTrash: Wallpaper?
     @State private var scannedLocalLibrary = false
-    @State private var themeSearch = ""
-    @State private var animeSearch = ""
-    @State private var favorites = false
+    @State private var selectedSeries = ""
+    @State private var showingFavorites = false
+    @State private var favoriteSearch = ""
+    @State private var selectingDownloads = false
+    @State private var selectedDownloadIDs: Set<String> = []
     @State private var showsFilters = true
     @State private var picker: LibraryFilterPicker?
     @State private var playback = PreviewPlayback()
@@ -113,19 +116,22 @@ struct LibraryView: View {
         _library = StateObject(wrappedValue: library())
     }
 
-    private var query: AnimeQuery? {
-        if app.category == .anime { return AnimeQuery(animeSearch) }
-        guard app.category.catalogTerm != nil else { return nil }
-        return AnimeQuery(themeSearch, category: app.category)
+    private var isSearching: Bool {
+        !showingFavorites && !app.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var showingFavorites: Bool { app.category == .anime && favorites }
+    private var query: AnimeQuery? {
+        if isSearching {
+            let query = AnimeQuery(app.searchText, category: nil)
+            return query.keywords.isEmpty ? nil : query
+        }
+        guard app.category.catalogTerm != nil else { return nil }
+        return AnimeQuery(app.category == .anime ? selectedSeries : "", category: app.category)
+    }
+
     private var discovery: AnimeQuery? { showingFavorites ? nil : query }
 
-    private var search: Binding<String> {
-        if app.category == .anime { return $animeSearch }
-        return query == nil ? $app.searchText : $themeSearch
-    }
+    private var search: Binding<String> { showingFavorites ? $favoriteSearch : $app.searchText }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -133,7 +139,7 @@ struct LibraryView: View {
             Rectangle().fill(panelSeparator).frame(height: 1)
             ZStack {
                 VStack(spacing: 0) {
-                    if showsFilters {
+                    if showsFilters && !showingFavorites && !isSearching {
                         filters.padding(.horizontal, 24).padding(.vertical, 12)
                         Rectangle().fill(panelSeparator).frame(height: 1)
                     }
@@ -150,8 +156,8 @@ struct LibraryView: View {
         .frame(minWidth: 800, minHeight: 555)
         .background(panelBackground)
         .sheet(item: $picker) { kind in
-            FilterPicker(kind: kind, selected: kind == .category ? app.category.rawValue : AnimeQuery(animeSearch).series?.title) { title in
-                if kind == .category { selectCategory(title) } else { animeSearch = title }
+            FilterPicker(kind: kind, selected: kind == .category ? app.category.rawValue : AnimeQuery(selectedSeries).series?.title) { title in
+                if kind == .category { selectCategory(title) } else { selectedSeries = title }
                 picker = nil
             }
         }
@@ -160,10 +166,28 @@ struct LibraryView: View {
         .task(id: discovery) {
             if let discovery { await library.open(discovery, debounce: search.wrappedValue.isEmpty ? .zero : .milliseconds(280)) }
         }
+        .onChange(of: app.searchText) {
+            if isSearching { selectedSeries = "" }
+            resetDownloadSelection()
+        }
+        .onChange(of: app.category) {
+            resetDownloadSelection()
+        }
         .onChange(of: app.previewSelection?.id) { playback = PreviewPlayback() }
         .task(id: app.downloadRevision) {
             await app.refreshDownloadedVideos()
             if !Task.isCancelled { scannedLocalLibrary = true }
+        }
+        .alert("将素材原文件移到废纸篓？", isPresented: Binding(
+            get: { materialForTrash != nil }, set: { if !$0 { materialForTrash = nil } }
+        ), presenting: materialForTrash) { wallpaper in
+            Button("移到废纸篓", role: .destructive) {
+                do { try app.trashMaterial(at: wallpaper.url) }
+                catch { app.playbackError = error.localizedDescription }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { wallpaper in
+            Text(wallpaper.url.path)
         }
         .alert("壁纸操作失败", isPresented: Binding(
             get: { app.playbackError != nil }, set: { if !$0 { app.playbackError = nil } }
@@ -174,23 +198,26 @@ struct LibraryView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            ApplicationIcon().frame(width: 38, height: 38)
+            LibraryBrandMark().frame(width: 38, height: 38)
             Text(WallpaperApp.displayName).font(.system(size: 23, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             if app.previewSelection == nil {
-                LibrarySearchField(prompt: app.category == .anime ? "搜索角色、番剧或风格" : "搜索素材", text: search)
+                LibrarySearchField(prompt: showingFavorites ? "搜索收藏" : "搜索全部素材", text: search)
                     .frame(minWidth: 140, idealWidth: 300, maxWidth: 360)
                 Spacer(minLength: 8)
             }
             HStack(spacing: 3) {
-                if app.previewSelection == nil {
-                    LibraryToolButton(title: showsFilters ? "收起筛选" : "展开筛选", icon: "line.3.horizontal.decrease",
-                                      highlighted: showsFilters) { showsFilters.toggle() }
-                    if app.category == .anime {
-                        LibraryToolButton(title: favorites ? "返回发现" : "查看收藏", icon: favorites ? "heart.fill" : "heart",
-                                          highlighted: favorites) { favorites.toggle() }
-                        if !showsFilters {
+                let insideFavorites = showingFavorites && app.previewSelection == nil
+                LibraryToolButton(title: insideFavorites ? "返回素材库" : "查看收藏", icon: showingFavorites ? "heart.fill" : "heart",
+                                  highlighted: showingFavorites) {
+                    setShowingFavorites(!insideFavorites)
+                }
+                if app.previewSelection == nil && !showingFavorites {
+                    if !isSearching {
+                        LibraryToolButton(title: showsFilters ? "收起筛选" : "展开筛选", icon: "line.3.horizontal.decrease",
+                                          highlighted: showsFilters) { showsFilters.toggle() }
+                        if app.category == .anime && !showsFilters {
                             LibraryToolButton(title: "查找全部番剧", icon: "rectangle.stack") { picker = .series }
                         }
                     }
@@ -209,10 +236,8 @@ struct LibraryView: View {
                     LibraryToolButton(title: title, icon: app.isPaused ? "play.circle" : "pause.circle",
                                       hint: "\(title) · \(current.title)", action: app.togglePause)
                 }
-                LibraryToolButton(title: "恢复系统壁纸", icon: "arrow.uturn.backward",
-                                  enabled: app.canRestoreSystemWallpaper, action: app.restoreSystemWallpaper)
-                LibraryToolButton(title: "下载管理", icon: app.activeDownloadID == nil ? "tray.and.arrow.down" : "arrow.down.circle.fill",
-                                  highlighted: app.activeDownloadID != nil) { app.showDownloads() }
+                LibraryToolButton(title: "下载管理", icon: !app.hasDownloads ? "tray.and.arrow.down" : "arrow.down.circle.fill",
+                                  highlighted: app.hasDownloads) { app.showDownloads() }
                 LibraryToolButton(title: "设置", icon: "gearshape") { app.showSettings() }
                 LibraryToolButton(title: "导入视频", icon: "plus", action: app.openVideo)
             }
@@ -226,18 +251,30 @@ struct LibraryView: View {
             quickFilters(.category, options: LibraryFilterPicker.categories.map(\.rawValue),
                          selected: app.category.rawValue, select: selectCategory)
             if app.category == .anime {
-                let query = AnimeQuery(animeSearch)
+                let query = AnimeQuery(selectedSeries)
                 let selected = query.keywords.isEmpty ? query.series?.title : nil
                 quickFilters(.series, options: AnimeSeries.featured.map(\.title), selected: selected) { title in
-                    animeSearch = selected == title ? "" : title
+                    selectedSeries = selected == title ? "" : title
                 }
             }
         }
     }
 
+    private func setShowingFavorites(_ show: Bool) {
+        resetDownloadSelection()
+        app.previewSelection = nil
+        favoriteSearch = ""
+        showingFavorites = show
+    }
+
+    private func resetDownloadSelection() {
+        selectingDownloads = false
+        selectedDownloadIDs.removeAll()
+    }
+
     private func selectCategory(_ title: String) {
         guard let category = LibraryCategory(rawValue: title), category != app.category else { return }
-        themeSearch = ""
+        selectedSeries = ""
         app.category = category
     }
 
@@ -290,11 +327,16 @@ struct LibraryView: View {
         let failed = discovery != nil && library.requestedQuery == discovery && library.failedPage == .first
         let loading = discovery != nil && results == nil && !failed
         let awaitingFirstItems = discovery != nil && results?.items.isEmpty == true && results?.nextPage != nil && library.failedPage == nil
-        let scanning = app.category == .local && !scannedLocalLibrary && app.imports.isEmpty && app.downloadedVideos.isEmpty
+        let scanning = !showingFavorites && app.category == .local && !scannedLocalLibrary && app.imports.isEmpty && app.downloadedVideos.isEmpty
         let showFirstLoad = loading || awaitingFirstItems || scanning
         let items: [LibraryItem]
-        if showingFavorites, let query {
-            items = library.favorites.filter(query.matches).map(LibraryItem.anime)
+        if showingFavorites {
+            let term = favoriteSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+            items = app.favorites.filter { item in
+                term.isEmpty || [item.title, item.subtitle].contains { $0.localizedStandardContains(term) }
+            }
+        } else if isSearching {
+            items = app.visibleItems + (results?.items ?? []).map(LibraryItem.anime)
         } else if let query {
             let previous = library.results
             let keepPrevious = loading && previous?.query.category == query.category && previous?.query.source == query.source
@@ -304,20 +346,59 @@ struct LibraryView: View {
         }
         return SlimScrollView {
             VStack(alignment: .leading, spacing: 17) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(showingFavorites ? "收藏" : app.category.rawValue)
+                HStack(alignment: showingFavorites ? .center : .firstTextBaseline, spacing: 10) {
+                    if showingFavorites {
+                        LibraryToolButton(title: "返回素材库", icon: "chevron.left", showsHoverHint: false) { setShowingFavorites(false) }
+                    }
+                    Text(showingFavorites ? "收藏" : isSearching ? "搜索结果" : app.category.rawValue)
                         .font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     if !showFirstLoad {
                         Text(failed ? "更新失败" : "\(items.count) 个素材")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    if items.contains(where: { $0.category != .local }) {
+                        Spacer()
+                        if selectingDownloads {
+                            let chosen = items.filter {
+                                selectedDownloadIDs.contains($0.id) && app.transferStatus(for: $0) == nil && app.existingDownload(of: $0) == nil
+                            }
+                            DetailButton("下载所选（\(chosen.count)）", icon: "arrow.down.to.line") {
+                                for item in chosen { app.download(item) }
+                                resetDownloadSelection()
+                                app.showDownloads()
+                            }.disabled(chosen.isEmpty)
+                        }
+                        DetailButton(selectingDownloads ? "取消选择" : "批量下载", icon: "checklist") {
+                            if selectingDownloads { resetDownloadSelection() } else { selectingDownloads = true }
+                        }
+                    }
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 168, maximum: 280), spacing: 14, alignment: .top)],
                           alignment: .leading, spacing: 15) {
                     ForEach(items) { item in
-                        let saved = if case let .anime(video) = item { library.isFavorite(video) } else { false }
-                        WallpaperCard(item: item, applied: item.isApplied(app.currentWallpaper), favorite: saved) {
-                            app.previewSelection = item
+                        let saved = app.isFavorite(item)
+                        if case let .local(wallpaper) = item {
+                            WallpaperCard(item: item, applied: item.isApplied(app.currentWallpaper), favorite: saved,
+                                          removeFavorite: { app.toggleFavorite(item) },
+                                          deleteMaterial: { materialForTrash = wallpaper },
+                                          inUse: app.currentWallpaper?.url.standardizedFileURL == wallpaper.url.standardizedFileURL,
+                                          isDownloaded: app.isDownloaded(item)) {
+                                app.previewSelection = item
+                            }
+                            .contextMenu { localActions(wallpaper) }
+                            .disabled(selectingDownloads)
+                        } else {
+                            let selectable = !selectingDownloads || (app.transferStatus(for: item) == nil && app.existingDownload(of: item) == nil)
+                            WallpaperCard(item: item, applied: item.isApplied(app.currentWallpaper), favorite: saved,
+                                          removeFavorite: { app.toggleFavorite(item) },
+                                          batchSelected: selectingDownloads ? selectedDownloadIDs.contains(item.id) : nil,
+                                          isDownloaded: app.isDownloaded(item),
+                                          downloadCenter: app.transferStatus(for: item) == .running ? app.downloads : nil) {
+                                if selectingDownloads {
+                                    if !selectedDownloadIDs.insert(item.id).inserted { selectedDownloadIDs.remove(item.id) }
+                                } else { app.previewSelection = item }
+                            }
+                            .disabled(!selectable)
                         }
                     }
                     if showFirstLoad && items.isEmpty {
@@ -330,8 +411,8 @@ struct LibraryView: View {
                         }
                     }
                 }
-                .opacity(loading && !items.isEmpty ? 0.55 : 1)
-                .disabled(loading)
+                .opacity(loading && !isSearching && !items.isEmpty ? 0.55 : 1)
+                .disabled(loading && !isSearching)
                 if items.isEmpty && !showFirstLoad && (showingFavorites || results?.nextPage == nil) {
                     emptyState(failed: failed)
                         .frame(maxWidth: .infinity).padding(.vertical, 30)
@@ -344,7 +425,7 @@ struct LibraryView: View {
             .padding(.horizontal, 24).padding(.vertical, 18)
         }
         .overlay {
-            if showFirstLoad && app.previewSelection == nil {
+            if showFirstLoad && (!isSearching || items.isEmpty) && app.previewSelection == nil {
                 CatalogLoadingWave(caption: "正在加载素材…")
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(.regularMaterial, in: Capsule())
@@ -352,20 +433,29 @@ struct LibraryView: View {
                     .allowsHitTesting(false)
             }
         }
-        .id("\(app.category.rawValue)|\(query?.cacheIdentity ?? app.searchText)|\(showingFavorites)")
+        .id(showingFavorites ? "favorites" : "\(app.category.rawValue)|\(query?.cacheIdentity ?? app.searchText)")
     }
 
     @ViewBuilder private func emptyState(failed: Bool) -> some View {
         if failed {
             ContentUnavailableView("暂时无法加载素材", systemImage: "exclamationmark.circle",
                                    description: Text("点击右上角的重试图标重新加载。"))
-        } else if showingFavorites && animeSearch.isEmpty {
+        } else if showingFavorites && search.wrappedValue.isEmpty {
             ContentUnavailableView("没有收藏的素材", systemImage: "heart")
-        } else if app.category == .local && app.imports.isEmpty && app.downloadedVideos.isEmpty {
+        } else if !showingFavorites && !isSearching && app.category == .local && app.imports.isEmpty && app.downloadedVideos.isEmpty {
             ContentUnavailableView("暂无本地视频", systemImage: "film", description: Text("点击右上角的加号导入视频。"))
         } else {
             ContentUnavailableView("没有匹配的素材", systemImage: "magnifyingglass")
         }
+    }
+
+    @ViewBuilder private func localActions(_ wallpaper: Wallpaper) -> some View {
+        if app.isImported(wallpaper.url) {
+            Button("移除导入记录（保留文件）") { app.removeImport(wallpaper.url) }
+        }
+        let inUse = app.isWallpaperInUse(wallpaper.url)
+        Button(inUse ? "删除素材（正在使用）" : "删除素材…", role: .destructive) { materialForTrash = wallpaper }
+            .disabled(inUse)
     }
 
     private func details(_ item: LibraryItem) -> some View {
@@ -379,14 +469,16 @@ struct LibraryView: View {
             let width = geometry.size.width - 48
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    DetailButton("返回素材库", icon: "chevron.left") { app.previewSelection = nil }
+                    DetailButton(showingFavorites ? "返回收藏" : "返回素材库", icon: "chevron.left") { app.previewSelection = nil }
                         .keyboardShortcut(.escape, modifiers: [])
                     Spacer()
-                    if case let .anime(video) = item, item.category == .anime {
-                        let saved = library.isFavorite(video)
-                        DetailButton(saved ? "取消收藏" : "收藏素材", icon: saved ? "heart.fill" : "heart") {
-                            library.toggleFavorite(video)
-                        }
+                    let saved = app.isFavorite(item)
+                    DetailButton(saved ? "取消收藏" : "收藏素材", icon: saved ? "heart.fill" : "heart") {
+                        app.toggleFavorite(item)
+                    }
+                    if case let .local(wallpaper) = item {
+                        Menu("管理素材") { localActions(wallpaper) }
+                            .fixedSize().actionPointer()
                     }
                 }
                 MaterialPreview(item: item, app: app, visible: app.libraryIsVisible && !app.isFullScreenPreviewOpen, playback: $playback)
@@ -416,26 +508,21 @@ struct LibraryView: View {
                     }
                     Spacer(minLength: 0)
                     if item.category != .local && app.existingDownload(of: item) == nil {
-                        DetailButton("下载", icon: "arrow.down.to.line") { app.download(item) }
-                            .disabled(app.loadingTitle != nil).help(item.downloadHelp)
+                        DetailDownloadButton(center: app.downloads, item: item) { app.download(item) }
+                            .disabled(app.transferStatus(for: item) != nil).help(item.downloadHelp)
                     }
                     let applied = item.isApplied(app.currentWallpaper)
                     DetailButton(applied ? "已设为壁纸" : "设为壁纸", icon: applied ? "checkmark" : "desktopcomputer", style: .prominent) {
                         app.apply(item)
                     }
-                    .disabled(applied || app.loadingTitle != nil)
+                    .disabled(applied || app.applyingItem?.id == item.id)
                 }
                 qualityControls(item)
-                if let loading = app.loadingTitle {
+                if app.transferStatus(for: item) == nil && app.applyingItem?.id == item.id {
                     HStack(spacing: 9) {
                         ProgressView().controlSize(.small)
-                        if app.activeDownloadID != nil {
-                            Text("正在下载 \(loading)…")
-                            Button("查看下载") { app.showDownloads() }.buttonStyle(.link).actionPointer()
-                        } else {
-                            Text("正在读取 \(loading)…")
-                            Button("取消", action: app.cancelRequest).buttonStyle(.link).actionPointer()
-                        }
+                        Text("正在读取 \(item.title)…")
+                        Button("取消", action: app.cancelRequest).buttonStyle(.link).actionPointer()
                     }
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -566,11 +653,11 @@ private struct FilterPicker: View {
             if pages > 1 {
                 HStack(spacing: 12) {
                     Spacer()
-                    Button("上一页") { page = current - 1 }.disabled(current == 0)
+                    Button("上一页") { page = current - 1 }.actionPointer().disabled(current == 0)
                     Text("\(current + 1) / \(pages)").monospacedDigit()
-                    Button("下一页") { page = current + 1 }.disabled(current + 1 >= pages)
+                    Button("下一页") { page = current + 1 }.actionPointer().disabled(current + 1 >= pages)
                 }
-                .font(.callout).buttonStyle(.borderless).actionPointer()
+                .font(.callout).buttonStyle(.borderless)
             }
         }
         .padding(20).frame(width: 568, height: 422)
@@ -586,24 +673,45 @@ private extension CGSize {
     var pixelLabel: String { "\(Int(width.rounded()))×\(Int(height.rounded()))" }
 }
 
+private struct DetailDownloadButton: View {
+    @ObservedObject var center: DownloadCenter
+    let item: LibraryItem
+    let action: () -> Void
+
+    var body: some View {
+        let entry = center.entries.first { $0.item.id == item.id && ($0.status.isActive || $0.status.canResume) }
+        let title = entry.map { $0.status.canResume ? "继续下载" : $0.status.label } ?? "下载"
+        let progress = entry?.status == .running ? (entry?.fraction ?? 0) : nil
+        DetailButton(title, icon: "arrow.down.to.line", progress: progress, action: action)
+            .accessibilityValue(entry?.fraction?.formatted(.percent.precision(.fractionLength(0))) ?? "")
+    }
+}
+
 private struct DetailButton: View {
     enum Style { case standard, prominent, video }
     let title: String
     let icon: String
+    let progress: Double?
     let style: Style
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
-    init(_ title: String, icon: String, style: Style = .standard, action: @escaping () -> Void) {
+    init(_ title: String, icon: String, style: Style = .standard, progress: Double? = nil, action: @escaping () -> Void) {
         self.title = title
         self.icon = icon
+        self.progress = progress
         self.style = style
         self.action = action
     }
 
     var body: some View {
         Button(action: action) {
-            Label(title, systemImage: icon)
+            Label {
+                Text(title)
+            } icon: {
+                if let progress { DownloadProgressArrow(fraction: progress) }
+                else { Image(systemName: icon) }
+            }
                 .labelStyle(CenteredIconLabelStyle())
                 .font(.system(size: 12, weight: .semibold))
                 .fixedSize().padding(.horizontal, style == .prominent ? 16 : 11)

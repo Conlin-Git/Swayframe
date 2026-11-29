@@ -198,11 +198,12 @@ struct CachedArtwork: View {
                         .resizable().aspectRatio(contentMode: contentMode)
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
-                } else if inScrollingGrid, let source, source != failedSource {
-                    Image(systemName: "photo")
-                        .font(.system(size: 20, weight: .light))
-                        .foregroundStyle(panelAccent.opacity(0.7))
-                        .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                } else if inScrollingGrid {
+                    LibraryBrandMark()
+                        .frame(width: 25, height: 25)
+                        .phaseAnimator(source != failedSource && !reduceMotion ? [false, true] : [false]) { mark, dimmed in
+                            mark.opacity(dimmed ? 0.45 : 0.8)
+                        } animation: { _ in .easeInOut(duration: 0.9) }
                 } else {
                     Image(systemName: "film").foregroundStyle(.secondary)
                 }

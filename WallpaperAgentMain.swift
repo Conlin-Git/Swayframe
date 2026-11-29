@@ -22,7 +22,7 @@ struct WallpaperAgentMain {
 private final class DesktopAgent: NSObject, NSApplicationDelegate {
     private let store: WallpaperSessionStore
     private var session: WallpaperSession?
-    private var playback: [DesktopPlayback] = []
+    private var playback: [CGDirectDisplayID: DesktopPlayback] = [:]
     private var timer: Timer?
     private var missingApplicationSince: Date?
     private var emptyStateSince: Date?
@@ -31,14 +31,18 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
     init(store: WallpaperSessionStore) { self.store = store }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NotificationCenter.default.addObserver(self, selector: #selector(rebuild),
+        NotificationCenter.default.addObserver(self, selector: #selector(updateScreens),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(displaysDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(displaysDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(updateMenuBackdrops), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         reload()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.reload() }
+            Task { @MainActor in
+                self?.reload()
+                self?.updateMenuBackdrops()
+            }
         }
     }
 
@@ -79,32 +83,63 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
         let needsNewSurfaces = session?.file != desired.file || session?.size != desired.size
         session = desired
         if needsNewSurfaces {
-            rebuild()
+            removeSurfaces()
+            updateScreens()
         } else {
-            playback.forEach { $0.setFraming(desired.framing) }
+            playback.values.forEach { $0.setFraming(desired.framing) }
             syncPlayback()
         }
     }
 
-    @objc private func rebuild() {
-        removeSurfaces()
+    @objc private func updateScreens() {
         guard let session else { return }
-        let asset = AVURLAsset(url: session.file)
-        playback = NSScreen.screens.map {
-            DesktopPlayback(screen: $0, asset: asset, videoSize: session.size, framing: session.framing)
+        var disconnected = Set(playback.keys)
+        var added: [DesktopPlayback] = []
+        for screen in NSScreen.screens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            let id = number.uint32Value
+            disconnected.remove(id)
+            if let surface = playback[id] {
+                surface.updateLayout(screen: screen, displayID: id)
+            } else {
+                let surface = DesktopPlayback(screen: screen, displayID: id, asset: AVURLAsset(url: session.file),
+                                              videoSize: session.size, framing: session.framing)
+                playback[id] = surface
+                added.append(surface)
+            }
         }
-        playback.forEach { $0.window.orderFrontRegardless() }
-        syncPlayback()
+        for id in disconnected {
+            playback.removeValue(forKey: id)?.close()
+        }
+        updateMenuBackdrops()
+        for surface in added {
+            surface.show()
+            if displaysAwake && !session.paused { surface.player.play() }
+        }
+    }
+
+    // Stage the video immediately below the visible system menu before Show Desktop
+    // starts. Finder activation and Dock's transition window can both arrive too late.
+    @objc private func updateMenuBackdrops() {
+        guard displaysAwake, !playback.isEmpty,
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return }
+        let menuLevel = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let bars = windows.compactMap { row -> CGRect? in
+            guard row[kCGWindowLayer as String] as? Int == menuLevel,
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation: bounds)
+        }
+        playback.values.forEach { $0.updateMenuBackdrop(visibleBars: bars) }
     }
 
     private func removeSurfaces() {
-        playback.forEach { $0.close() }
+        playback.values.forEach { $0.close() }
         playback.removeAll()
     }
 
     private func syncPlayback() {
         let plays = displaysAwake && session?.paused == false
-        for surface in playback {
+        for surface in playback.values {
             if plays { surface.player.play() }
             else { surface.player.pause() }
         }

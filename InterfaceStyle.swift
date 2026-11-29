@@ -18,10 +18,14 @@ let panelAccent = Color(nsColor: .adaptive(
     dark: NSColor(srgbRed: 0.61, green: 0.69, blue: 1, alpha: 1)))
 let panelSeparator = Color.primary.opacity(0.1)
 
-struct ApplicationIcon: View {
+struct LibraryBrandMark: View {
+    private static let artwork = Bundle.main.image(forResource: "LibraryBrandMark.png")
+
     var body: some View {
-        Image(nsImage: Bundle.main.image(forResource: "AppIcon") ?? NSApp.applicationIconImage)
-            .resizable().scaledToFit().accessibilityHidden(true)
+        if let artwork = Self.artwork {
+            Image(nsImage: artwork)
+                .resizable().interpolation(.high).scaledToFit().accessibilityHidden(true)
+        }
     }
 }
 
@@ -33,13 +37,9 @@ private struct ActionPointer: ViewModifier {
     @Environment(\.isEnabled) private var enabled
 
     func body(content: Content) -> some View {
-        if #available(macOS 15, *) {
-            content.pointerStyle(enabled ? .link : nil)
-        } else {
-            content.overlay {
-                if enabled {
-                    HandCursorRegion().allowsHitTesting(false).accessibilityHidden(true)
-                }
+        content.overlay {
+            if enabled {
+                HandCursorRegion().allowsHitTesting(false).accessibilityHidden(true)
             }
         }
     }
@@ -168,6 +168,7 @@ struct LibraryToolButton: View {
     var highlighted = false
     var enabled = true
     var hint: String?
+    var showsHoverHint = true
     let action: () -> Void
 
     @State private var hovered = false
@@ -187,7 +188,11 @@ struct LibraryToolButton: View {
         .disabled(!enabled)
         .accessibilityLabel(title)
         .accessibilityHint(hint ?? title)
-        .background(ToolHoverRegion { hovered = $0 })
+        .background {
+            if showsHoverHint {
+                ToolHoverRegion { hovered = $0 }
+            }
+        }
         .anchorPreference(key: ToolHintKey.self, value: .bounds) { hovered ? ToolHint(text: hint ?? title, anchor: $0) : nil }
     }
 }

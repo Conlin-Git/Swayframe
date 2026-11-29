@@ -3,7 +3,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct Wallpaper: Equatable {
+struct Wallpaper: Codable, Equatable {
     let title: String
     let url: URL
 
@@ -25,45 +25,53 @@ struct Wallpaper: Equatable {
 
         var request = URLRequest(url: remote)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        let (temporary, response): (URL, URLResponse)
+        let temporary: URL
+        let checkpoint = DownloadCheckpoint(url)
         if let progress {
-            let transfer = TrackedTransfer(report: progress)
-            (temporary, response) = try await transfer.download(request, configuration: session.configuration)
+            let transfer = ResumableTransfer(checkpoint: checkpoint, acceptedHost: acceptedHost, report: progress)
+            temporary = try await transfer.download(request, configuration: session.configuration)
         } else {
-            (temporary, response) = try await session.download(for: request)
+            let (file, response) = try await session.download(for: request)
+            let host = response.url?.host
+            let matchesSource = host == remote.host || acceptedHost.map { host == $0 || host?.hasSuffix("." + $0) == true } == true
+            guard (response as? HTTPURLResponse)?.statusCode == 200, remote.scheme == "https",
+                  response.url?.scheme == "https", matchesSource else {
+                try? fileManager.removeItem(at: file)
+                throw WallpaperError.downloadFailed
+            }
+            temporary = file
         }
-        defer { try? fileManager.removeItem(at: temporary) }
+        defer { if progress == nil { try? fileManager.removeItem(at: temporary) } }
         try Task.checkCancellation()
-        let host = response.url?.host
-        let matchesSource = host == remote.host || acceptedHost.map { source in
-            host == source || host?.hasSuffix("." + source) == true
-        } == true
-        guard (response as? HTTPURLResponse)?.statusCode == 200, remote.scheme == "https",
-              response.url?.scheme == "https", matchesSource else {
-            throw WallpaperError.downloadFailed
-        }
-
         let folder = url.deletingLastPathComponent()
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        let staging = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(url.pathExtension)
+        let staging = folder.appendingPathComponent("." + UUID().uuidString).appendingPathExtension(url.pathExtension)
         defer { try? fileManager.removeItem(at: staging) }
-        if acceptedHost != nil, try VideoArchive.isZIP(temporary) {
-            try VideoArchive.extract(from: temporary, to: staging)
-        } else {
-            try fileManager.moveItem(at: temporary, to: staging)
-        }
-        let asset = try await Wallpaper(title: title, url: staging).playableAsset()
-        if let expectedSize {
-            let size = try await asset.displayVideoSize()
-            guard size == expectedSize else { throw WallpaperError.sourceUnavailable }
+        do {
+            if acceptedHost != nil, try VideoArchive.isZIP(temporary) {
+                try VideoArchive.extract(from: temporary, to: staging)
+            } else if progress != nil {
+                do { try fileManager.linkItem(at: temporary, to: staging) }
+                catch { try fileManager.copyItem(at: temporary, to: staging) }
+            } else {
+                try fileManager.moveItem(at: temporary, to: staging)
+            }
+            let asset = try await Wallpaper(title: title, url: staging).playableAsset()
+            if let expectedSize {
+                let size = try await asset.displayVideoSize()
+                guard size == expectedSize else { throw WallpaperError.sourceUnavailable }
+            }
+        } catch {
+            if progress != nil && !Task.isCancelled { checkpoint.discard() }
+            throw error
         }
         try Task.checkCancellation()
-
         do {
             try fileManager.moveItem(at: staging, to: url)
         } catch CocoaError.fileWriteFileExists {
             // Another request already saved this video.
         }
+        if progress != nil { checkpoint.discard() }
         return self
     }
 }
@@ -174,8 +182,8 @@ enum LibraryCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
-struct OnlineVideo: Equatable {
-    enum Provider: String, CaseIterable {
+struct OnlineVideo: Codable, Equatable {
+    enum Provider: String, Codable, CaseIterable {
         case hubble = "ESA/Hubble"
         case eso = "ESO"
 
@@ -255,16 +263,61 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     private var downloadsWindow: NSWindow?
     private var settingsWindow: NSWindow?
     @Published private var fullScreenPreviewWindow: FullScreenPreviewWindow?
+    private var pendingLocalFile: URL?
     private var request: Task<Void, Never>?
     private let defaults: UserDefaults
     private let agent: WallpaperAgentController
     private let downloadSession: URLSession
     @Published private(set) var currentWallpaper: Wallpaper?
-    @Published private(set) var loadingTitle: String?
-    @Published private(set) var activeDownloadID: UUID?
+    @Published private(set) var applyingItem: LibraryItem?
+    private var loadingTitle: String? { applyingItem?.title }
+    private struct DownloadJob {
+        let id: UUID
+        let item: LibraryItem
+        let directory: URL
+        var task: Task<Void, Never>?
+    }
+    @Published private var jobs: [DownloadJob] = []
+    var hasDownloads: Bool { !jobs.isEmpty }
+    func transferStatus(for item: LibraryItem) -> DownloadCenter.Status? {
+        guard let job = jobs.first(where: { $0.item.id == item.id }) else { return nil }
+        return job.task == nil ? .queued : .running
+    }
+
+    @Published private(set) var favorites: [LibraryItem] = []
+
+    func isFavorite(_ item: LibraryItem) -> Bool { favorites.contains { $0.id == item.id } }
+
+    func toggleFavorite(_ item: LibraryItem) {
+        if isFavorite(item) { favorites.removeAll { $0.id == item.id } }
+        else { favorites.insert(item, at: 0) }
+        saveFavorites()
+    }
+
+    private func saveFavorites() {
+        if let data = try? JSONEncoder().encode(favorites) { defaults.set(data, forKey: "libraryFavorites") }
+    }
+
+    private func loadFavorites() {
+        if let data = defaults.data(forKey: "libraryFavorites"),
+           let saved = try? JSONDecoder().decode([LibraryItem].self, from: data) {
+            favorites = saved
+            return
+        }
+        let anime = defaults.data(forKey: "animeFavorites").flatMap { try? JSONDecoder().decode([AnimeVideo].self, from: $0) } ?? []
+        let local = (defaults.stringArray(forKey: "favoriteLocalPaths") ?? []).map { path in
+            let file = URL(fileURLWithPath: path).standardizedFileURL
+            return LibraryItem.local(Wallpaper(title: file.deletingPathExtension().lastPathComponent, url: file))
+        }
+        var seen = Set<String>()
+        favorites = (anime.map(LibraryItem.anime) + local).filter { seen.insert($0.id).inserted }
+        saveFavorites()
+    }
+
     @Published private(set) var isPaused = false
     @Published private(set) var libraryIsVisible = false
     @Published private(set) var imports: [Wallpaper] = []
+    @Published private var downloadedFiles = Set<URL>()
     @Published private(set) var downloadedVideos: [Wallpaper] = []
     @Published var category: LibraryCategory = .local
     @Published var searchText = ""
@@ -284,7 +337,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     @Published private(set) var isClearingPreviewCache = false
     private var previousDownloadDirectories: [URL]
     let updater = ReleaseUpdater()
-    let downloads = DownloadCenter()
+    let downloads: DownloadCenter
 
     let previewCache: VideoPreviewCache
     static let defaultDownloadDirectory = URL.downloadsDirectory.appendingPathComponent("Swayframe", isDirectory: true)
@@ -302,12 +355,14 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         self.defaults = defaults
         self.agent = agent
         self.previewCache = previewCache
+        self.downloads = DownloadCenter(defaults: defaults)
         self.downloadSession = downloadSession
         downloadDirectory = defaults.string(forKey: "downloadDirectory").map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? Self.defaultDownloadDirectory
         previousDownloadDirectories = (defaults.stringArray(forKey: "previousDownloadDirectories") ?? [])
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
         super.init()
+        loadFavorites()
         imports = (defaults.stringArray(forKey: "importedVideoPaths") ?? []).map {
             let url = URL(fileURLWithPath: $0)
             return Wallpaper(title: url.deletingPathExtension().lastPathComponent, url: url)
@@ -322,6 +377,18 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        if #available(macOS 26, *), let iconURL = Bundle.main.url(forResource: "DockIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: iconURL) {
+            let tile = NSApp.dockTile
+            let artwork = NSImageView(frame: NSRect(origin: .zero, size: tile.size))
+            artwork.image = icon
+            artwork.imageScaling = .scaleProportionallyUpOrDown
+            tile.contentView = artwork
+            tile.display()
+        }
+        if FileManager.default.fileExists(atPath: ScreenSaverIntegration.installedModule.path) {
+            syncScreenSaver(updateModule: true)
+        }
         do { try agent.ensureRunning() }
         catch { playbackError = "无法启动壁纸播放进程。\n\(error.localizedDescription)" }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -345,7 +412,12 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for job in jobs { job.task?.cancel() }
         cancelRequest()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if downloadsWindow?.isVisible == true { downloadRevision += 1 }
     }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -406,7 +478,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
 
     func showDownloads(activate: Bool = true) {
         if downloadsWindow == nil {
-            let view = DownloadsView(center: downloads, app: self) { [weak self] id in self?.cancelDownload(id) }
+            let view = DownloadsView(center: downloads, app: self) { [weak self] id in self?.pauseDownload(id) }
             downloadsWindow = auxiliaryWindow("下载", width: 585, height: 405, content: view, resizable: true)
         }
         downloadRevision += 1
@@ -416,8 +488,32 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         }
     }
 
-    private func cancelDownload(_ id: UUID) {
-        if id == activeDownloadID { cancelRequest() }
+    func pauseDownload(_ id: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let job = jobs[index]
+        if applyingItem?.id == job.item.id { cancelRequest() }
+        if let task = job.task {
+            downloads.pausing(id)
+            task.cancel()
+        } else {
+            jobs.remove(at: index)
+            downloads.finish(id, as: .paused)
+        }
+    }
+
+    func resumeDownload(_ id: UUID) {
+        guard let entry = downloads.entries.first(where: { $0.id == id && $0.status.canResume }),
+              transferStatus(for: entry.item) == nil else { return }
+        if let file = existingDownload(of: entry.item) {
+            downloads.requeue(id)
+            downloadedFiles.insert(file.url.standardizedFileURL)
+            downloads.finish(id, as: .completed)
+            downloadRevision += 1
+            return
+        }
+        downloads.requeue(id)
+        jobs.append(DownloadJob(id: id, item: entry.item, directory: entry.directory))
+        startQueuedDownloads()
     }
 
     func showSettings(activate: Bool = true) {
@@ -512,25 +608,67 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func apply(_ item: LibraryItem) {
-        requestWallpaper(item, applyToDesktop: true)
+        cancelRequest()
+        applyingItem = item
+        if case let .local(wallpaper) = item {
+            applyFile(wallpaper)
+        } else if let cached = existingDownload(of: item) {
+            applyFile(cached)
+        } else {
+            download(item)
+        }
     }
 
     func download(_ item: LibraryItem) {
-        requestWallpaper(item, applyToDesktop: false)
+        guard item.category != .local, transferStatus(for: item) == nil,
+              existingDownload(of: item) == nil else { return }
+        if let previous = downloads.entries.first(where: { $0.item.id == item.id && $0.status.canResume }) {
+            resumeDownload(previous.id)
+            return
+        }
+        jobs.append(DownloadJob(id: downloads.begin(item, directory: downloadDirectory), item: item, directory: downloadDirectory))
+        startQueuedDownloads()
     }
 
-    private func requestWallpaper(_ item: LibraryItem, applyToDesktop: Bool) {
-        let directory = downloadDirectory
-        let session = downloadSession
-        let cached = existingDownload(of: item)
-        let needsDownload = cached == nil && item.cachedOriginal(in: directory) != nil
-        guard applyToDesktop || needsDownload else { return }
-        load(item.title, trackDownload: needsDownload, applyToDesktop: applyToDesktop) { progress in
-            if let cached { return cached }
-            switch item {
-            case let .local(wallpaper): return wallpaper
-            case let .online(video): return try await video.localWallpaper(cache: directory, session: session, progress: progress)
-            case let .anime(video): return try await video.localWallpaper(cache: directory, session: session, progress: progress)
+    private func startQueuedDownloads() {
+        let available = 3 - jobs.filter { $0.task != nil }.count
+        for index in jobs.indices.filter({ jobs[$0].task == nil }).prefix(max(0, available)) {
+            let job = jobs[index]
+            downloads.start(job.id)
+            jobs[index].task = Task {
+                let progress: @Sendable (TransferProgress) -> Void = { [downloads] event in
+                    Task { @MainActor in downloads.update(job.id, event) }
+                }
+                do {
+                    let file: Wallpaper
+                    switch job.item {
+                    case let .online(video):
+                        file = try await video.localWallpaper(cache: job.directory, session: downloadSession, progress: progress)
+                    case let .anime(video):
+                        file = try await video.localWallpaper(cache: job.directory, session: downloadSession, progress: progress)
+                    case .local: throw WallpaperError.sourceUnavailable
+                    }
+                    downloadedFiles.insert(file.url.standardizedFileURL)
+                    downloads.finish(job.id, as: .completed)
+                    downloadRevision += 1
+                    if applyingItem?.id == job.item.id { applyFile(file) }
+                } catch {
+                    if Task.isCancelled {
+                        downloads.finish(job.id, as: .paused)
+                        jobs.removeAll { $0.id == job.id }
+                        startQueuedDownloads()
+                        return
+                    }
+                    downloads.finish(job.id, as: .failed(error.localizedDescription))
+                    if applyingItem?.id == job.item.id {
+                        cancelRequest()
+                        playbackError = "无法应用「\(job.item.title)」\n\(error.localizedDescription)"
+                    } else if previewSelection?.id == job.item.id {
+                        playbackError = "「\(job.item.title)」下载失败"
+                    }
+                }
+                jobs.removeAll { $0.id == job.id }
+                startQueuedDownloads()
             }
         }
     }
@@ -542,6 +680,14 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
             }
         }
         return nil
+    }
+
+    func isDownloaded(_ item: LibraryItem) -> Bool {
+        if case let .local(file) = item { return downloadedFiles.contains(file.url.standardizedFileURL) }
+        return downloadRoots.contains { directory in
+            guard let file = item.cachedOriginal(in: directory) else { return false }
+            return downloadedFiles.contains(file.url.standardizedFileURL)
+        }
     }
 
     private var downloadRoots: [URL] {
@@ -572,9 +718,9 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         return try await previewStorageUsage()
     }
 
-    func downloadedWallpapers() async -> [DownloadedWallpaper] {
+    func downloadedWallpapers(includeImports: Bool = false) async -> [DownloadedWallpaper] {
         let roots = downloadRoots
-        let imported = Set(imports.map { $0.url.standardizedFileURL.path })
+        let imported = includeImports ? [] : Set(imports.map { $0.url.standardizedFileURL.path })
         var result = await Task.detached(priority: .utility) {
             DownloadedWallpaper.scan(roots: roots, excluding: imported)
         }.value
@@ -586,24 +732,67 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     func refreshDownloadedVideos() async {
-        let files = await downloadedWallpapers()
-        guard !Task.isCancelled else { return }
-        downloadedVideos = files.filter(\.isVideo).map { Wallpaper(title: $0.title, url: $0.file) }
+        let revision = downloadRevision
+        let files = await downloadedWallpapers(includeImports: true)
+        guard !Task.isCancelled, revision == downloadRevision else { return }
+        downloadedFiles = Set(files.map { $0.file.standardizedFileURL })
+        let imported = Set(imports.map { $0.url.standardizedFileURL })
+        downloadedVideos = files.filter { $0.isVideo && !imported.contains($0.file.standardizedFileURL) }.map { Wallpaper(title: $0.title, url: $0.file) }
+        // Older local favorites only stored a path. Recover catalog titles after the scan.
+        let knownFiles = Dictionary(downloadedVideos.map { ($0.url.standardizedFileURL, $0) },
+                                    uniquingKeysWith: { first, _ in first })
+        let resolved = favorites.map { item -> LibraryItem in
+            guard case let .local(file) = item, let known = knownFiles[file.url.standardizedFileURL] else { return item }
+            return .local(known)
+        }
+        if resolved != favorites {
+            favorites = resolved
+            saveFavorites()
+        }
     }
 
     func isWallpaperInUse(_ file: URL) -> Bool {
-        let selected = agent.current?.file ?? currentWallpaper?.url
-        return selected?.standardizedFileURL.path == file.standardizedFileURL.path
+        let path = file.resolvingSymlinksInPath().standardizedFileURL.path
+        return [agent.store.current()?.file, currentWallpaper?.url, pendingLocalFile].contains {
+            $0?.resolvingSymlinksInPath().standardizedFileURL.path == path
+        }
     }
 
-    func trashDownload(_ item: DownloadedWallpaper) throws {
-        guard !isWallpaperInUse(item.file) else {
-            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "请先恢复系统壁纸或切换到其他素材。"])
+    func isImported(_ file: URL) -> Bool {
+        imports.contains { $0.url.standardizedFileURL == file.standardizedFileURL }
+    }
+
+    private func forgetImport(_ file: URL) {
+        imports.removeAll { $0.url.standardizedFileURL == file.standardizedFileURL }
+        defaults.set(imports.map { $0.url.path }, forKey: "importedVideoPaths")
+    }
+
+    private func closeLocalDetail(for file: URL) {
+        if case let .local(item) = previewSelection, item.url.standardizedFileURL == file.standardizedFileURL {
+            previewSelection = nil
         }
-        let values = try item.file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    }
+
+    func removeImport(_ file: URL) {
+        guard isImported(file) else { return }
+        forgetImport(file)
+        closeLocalDetail(for: file)
+        downloadRevision += 1
+    }
+
+    func trashMaterial(at file: URL) throws {
+        guard !isWallpaperInUse(file) else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "素材正在使用，请先切换壁纸或恢复系统壁纸。"])
+        }
+        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
-        try FileManager.default.trashItem(at: item.file, resultingItemURL: nil)
-        downloads.forgetFile(item.file)
+        try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+        if isImported(file) { forgetImport(file) }
+        downloadedFiles.remove(file.standardizedFileURL)
+        downloadedVideos.removeAll { $0.url.standardizedFileURL == file.standardizedFileURL }
+        closeLocalDetail(for: file)
+        let removed = LibraryItem.local(Wallpaper(title: file.lastPathComponent, url: file))
+        if isFavorite(removed) { toggleFavorite(removed) }
         downloadRevision += 1
     }
 
@@ -650,56 +839,56 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         previewSelection = .local(first)
     }
 
-    private func load(_ title: String, trackDownload: Bool, applyToDesktop: Bool,
-                      resolve: @escaping ((@Sendable (TransferProgress) -> Void)?) async throws -> Wallpaper) {
-        cancelRequest()
-        loadingTitle = title
-        let progress: (@Sendable (TransferProgress) -> Void)?
-        if trackDownload {
-            let id = downloads.begin(title)
-            let center = downloads
-            activeDownloadID = id
-            progress = { event in Task { @MainActor in center.update(id, event) } }
-        } else {
-            progress = nil
-        }
-        request = Task { [weak self] in
+    private func applyFile(_ wallpaper: Wallpaper) {
+        pendingLocalFile = wallpaper.url
+        request = Task {
             do {
-                let wallpaper = try await resolve(progress)
+                let asset = try await wallpaper.playableAsset()
+                let size = try await asset.displayVideoSize()
                 try Task.checkCancellation()
-                guard let self else { return }
-                if applyToDesktop {
-                    let asset = try await wallpaper.playableAsset()
-                    let size = try await asset.displayVideoSize()
-                    try Task.checkCancellation()
-                    try self.agent.apply(file: wallpaper.url, title: wallpaper.title, size: size, framing: self.framing)
-                    self.currentWallpaper = wallpaper
-                    self.isPaused = false
-                }
-                let bytes = (try? wallpaper.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
-                self.endRequest(.completed, finalBytes: bytes, file: wallpaper.url)
+                try agent.apply(file: wallpaper.url, title: wallpaper.title, size: size, framing: framing)
+                syncScreenSaver()
+                currentWallpaper = wallpaper
+                isPaused = false
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.endRequest(.failed(error.localizedDescription))
-                let action = applyToDesktop ? "应用" : "下载"
-                self?.playbackError = "无法\(action)「\(title)」\n\(error.localizedDescription)"
+                playbackError = "无法应用「\(wallpaper.title)」\n\(error.localizedDescription)"
             }
+            clearApplyRequest()
         }
     }
 
     @objc func cancelRequest() {
         request?.cancel()
-        endRequest(.canceled)
+        clearApplyRequest()
     }
 
-    private func endRequest(_ status: DownloadCenter.Status, finalBytes: Int64? = nil, file: URL? = nil) {
-        if let id = activeDownloadID {
-            downloads.finish(id, as: status, finalBytes: finalBytes, file: file)
-            downloadRevision += 1
-        }
-        activeDownloadID = nil
+    private func clearApplyRequest() {
+        pendingLocalFile = nil
         request = nil
-        loadingTitle = nil
+        applyingItem = nil
+    }
+
+    func configureScreenSaver() async throws {
+        try await ScreenSaverIntegration.shared.install()
+        try await ScreenSaverIntegration.shared.sync(from: agent.store)
+        let pane: String
+        if #available(macOS 26, *) { pane = "com.apple.Wallpaper-Settings.extension" }
+        else { pane = "com.apple.ScreenSaver-Settings.extension" }
+        guard NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:\(pane)")!) else {
+            throw CocoaError(.featureUnsupported)
+        }
+    }
+
+    private func syncScreenSaver(updateModule: Bool = false) {
+        Task {
+            do {
+                if updateModule { try await ScreenSaverIntegration.shared.install() }
+                try await ScreenSaverIntegration.shared.sync(from: agent.store)
+            } catch {
+                playbackError = "无法同步屏幕保护程序。\n\(error.localizedDescription)"
+            }
+        }
     }
 
     @objc private func refreshScreenSize() {
@@ -717,7 +906,10 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
     }
 
     private func updateAgent(framing: WallpaperFraming, paused: Bool) {
-        do { try agent.update(framing: framing, paused: paused) }
+        do {
+            try agent.update(framing: framing, paused: paused)
+            syncScreenSaver()
+        }
         catch { playbackError = "无法更新动态壁纸。\n\(error.localizedDescription)" }
     }
 
@@ -725,6 +917,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         cancelRequest()
         do {
             try agent.stop()
+            syncScreenSaver()
             currentWallpaper = nil
             isPaused = false
             playbackError = nil

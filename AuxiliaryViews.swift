@@ -7,100 +7,38 @@ struct TransferProgress: Sendable {
     let expected: Int64
 }
 
-final class TrackedTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private typealias Download = (URL, URLResponse)
-    private let report: @Sendable (TransferProgress) -> Void
-    private let lock = NSLock()
-    private var task: URLSessionDownloadTask?
-    private var completion: CheckedContinuation<Download, any Error>?
-    private var downloaded: Result<Download, any Error>?
-    private var canceled = false
-
-    init(report: @escaping @Sendable (TransferProgress) -> Void) { self.report = report }
-
-    func download(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (URL, URLResponse) {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-                let task = session.downloadTask(with: request)
-                let shouldStart = lock.withLock {
-                    guard !canceled else { return false }
-                    self.task = task
-                    completion = continuation
-                    return true
-                }
-                if shouldStart {
-                    task.resume()
-                } else {
-                    session.invalidateAndCancel()
-                    continuation.resume(throwing: CancellationError())
-                }
-            }
-        } onCancel: {
-            let task = self.lock.withLock {
-                self.canceled = true
-                return self.task
-            }
-            task?.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let manager = FileManager.default
-        let saved = manager.temporaryDirectory.appendingPathComponent("wallpaper-\(UUID().uuidString).download")
-        let result = Result<Download, any Error> {
-            guard let response = downloadTask.response else { throw WallpaperError.downloadFailed }
-            try manager.moveItem(at: location, to: saved)
-            return (saved, response)
-        }
-        lock.withLock { downloaded = result }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        report(TransferProgress(received: totalBytesWritten, expected: totalBytesExpectedToWrite))
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        let (continuation, result, wasCanceled) = lock.withLock {
-            let state = (completion, downloaded, canceled)
-            completion = nil
-            downloaded = nil
-            self.task = nil
-            return state
-        }
-        session.finishTasksAndInvalidate()
-        if wasCanceled || error != nil {
-            if case let .success((saved, _)) = result { try? FileManager.default.removeItem(at: saved) }
-            continuation?.resume(throwing: error ?? CancellationError())
-        } else {
-            continuation?.resume(with: result ?? .failure(WallpaperError.downloadFailed))
-        }
-    }
-}
-
 @MainActor
 final class DownloadCenter: ObservableObject {
-    enum Status: Equatable {
-        case running, completed, canceled, failed(String)
+    enum Status: Codable, Equatable {
+        case queued, running, pausing, paused, completed, failed(String)
+
+        var isActive: Bool { self == .queued || self == .running || self == .pausing }
+        var canResume: Bool {
+            if case .failed = self { return true }
+            return self == .paused
+        }
 
         var label: String {
             switch self {
+            case .queued: "等待下载"
             case .running: "下载中"
             case .completed: "已下载"
-            case .canceled: "已取消"
+            case .pausing: "正在暂停"
+            case .paused: "已暂停"
             case .failed: "下载失败"
             }
         }
     }
 
-    struct Entry: Identifiable {
-        let id = UUID()
-        var title: String
-        var status: Status = .running
+    struct Entry: Codable, Identifiable {
+        var id = UUID()
+        let item: LibraryItem
+        let directory: URL
+        var title: String { item.title }
+        var checkpoint: DownloadCheckpoint? { item.cachedOriginal(in: directory).map { DownloadCheckpoint($0.url) } }
+        var status: Status = .queued
         var received: Int64 = 0
         var expected: Int64 = 0
-        var file: URL?
 
         var fraction: Double? {
             guard expected > 0 else { return nil }
@@ -111,21 +49,64 @@ final class DownloadCenter: ObservableObject {
     @Published private(set) var entries: [Entry] = []
     private var lastProgressUpdate: [UUID: ContinuousClock.Instant] = [:]
 
-    func begin(_ title: String) -> UUID {
-        let entry = Entry(title: title)
-        var retainedHistory = 0
-        let previous = entries.filter {
-            if $0.status == .running { return true }
-            retainedHistory += 1
-            return retainedHistory < 30
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        guard let data = defaults.data(forKey: "downloadTasks"),
+              let saved = try? JSONDecoder().decode([Entry].self, from: data) else { return }
+        entries = saved.compactMap { entry in
+            guard entry.status != .completed else { return nil }
+            var entry = entry
+            if entry.status.isActive { entry.status = .paused }
+            if entry.status.canResume { Self.readCheckpoint(&entry) }
+            return entry
         }
-        entries = [entry] + previous
+        if entries.count != saved.count { persist() }
+    }
+
+    private static func readCheckpoint(_ entry: inout Entry) {
+        guard let cp = entry.checkpoint else { return }
+        entry.received = cp.size
+        entry.expected = cp.record?.total ?? 0
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: "downloadTasks") }
+    }
+
+    func begin(_ item: LibraryItem, directory: URL) -> UUID {
+        let entry = Entry(item: item, directory: directory)
+        entries.insert(entry, at: 0)
+        persist()
         return entry.id
+    }
+
+    func requeue(_ id: UUID) {
+        guard let i = entries.firstIndex(where: { $0.id == id && $0.status.canResume }) else { return }
+        entries[i].status = .queued
+        lastProgressUpdate[id] = nil
+        persist()
+    }
+
+    func pausing(_ id: UUID) {
+        guard let i = entries.firstIndex(where: { $0.id == id && $0.status == .running }) else { return }
+        entries[i].status = .pausing
+    }
+
+    func discard(_ id: UUID) {
+        guard let i = entries.firstIndex(where: { $0.id == id && $0.status.canResume }) else { return }
+        entries[i].checkpoint?.discard()
+        entries.remove(at: i)
+        persist()
+    }
+
+    func start(_ id: UUID) {
+        guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].status == .queued else { return }
+        entries[i].status = .running
     }
 
     func update(_ id: UUID, _ progress: TransferProgress) {
         guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status == .running,
-              progress.received >= entries[index].received,
               progress.received != entries[index].received || max(0, progress.expected) != entries[index].expected else { return }
         let now = ContinuousClock.now
         if let previous = lastProgressUpdate[id], now - previous < .milliseconds(160),
@@ -137,23 +118,18 @@ final class DownloadCenter: ObservableObject {
         entries[index] = entry
     }
 
-    func finish(_ id: UUID, as status: Status, finalBytes: Int64? = nil, file: URL? = nil) {
-        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status == .running else { return }
-        var entry = entries[index]
-        entry.status = status
-        entry.file = file
-        if let finalBytes, status == .completed {
-            entry.received = finalBytes
-            entry.expected = finalBytes
+    func finish(_ id: UUID, as status: Status) {
+        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].status.isActive else { return }
+        if status == .completed {
+            entries.remove(at: index)
+        } else {
+            var entry = entries[index]
+            entry.status = status
+            if status.canResume { Self.readCheckpoint(&entry) }
+            entries[index] = entry
         }
-        entries[index] = entry
         lastProgressUpdate[id] = nil
-    }
-
-    func forgetFile(_ file: URL) {
-        for index in entries.indices where entries[index].file?.standardizedFileURL.path == file.standardizedFileURL.path {
-            entries[index].file = nil
-        }
+        persist()
     }
 }
 
@@ -211,8 +187,8 @@ struct DownloadsView: View {
 
     private func row(_ entry: DownloadCenter.Entry) -> some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: entry.status == .completed ? "checkmark.circle.fill" : "film")
-                .foregroundStyle(entry.status == .completed ? Color.green : Color.secondary)
+            Image(systemName: "film")
+                .foregroundStyle(.secondary)
                 .frame(width: 20, height: 20).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 7) {
                 Text(entry.title).font(.system(size: 14, weight: .medium)).lineLimit(2)
@@ -227,22 +203,21 @@ struct DownloadsView: View {
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                if case let .failed(message) = entry.status {
-                    Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                }
+
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if entry.status == .running {
+            if entry.status == .queued || entry.status == .running {
                 Button { cancel(entry.id) } label: {
-                    Text("取消").font(.caption.weight(.medium)).foregroundStyle(.primary)
+                    Text("暂停").font(.caption.weight(.medium)).foregroundStyle(.primary)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(SurfaceButtonStyle(radius: 7))
-            } else if let file = entry.file {
-                Button("显示文件") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
-                    .actionPointer()
-                    .buttonStyle(.borderless)
+            } else if entry.status.canResume {
+                Button(entry.received > 0 ? "继续下载" : "下载") { app.resumeDownload(entry.id) }
+                    .buttonStyle(.borderless).actionPointer()
+                Button("移除任务") { center.discard(entry.id) }
+                    .buttonStyle(.borderless).actionPointer().help("移除任务并清除已缓存的下载分段")
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
@@ -260,7 +235,7 @@ struct AboutWallpaperView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ApplicationIcon()
+            LibraryBrandMark()
                 .frame(width: 86, height: 86)
                 .padding(.bottom, 15).accessibilityHidden(true)
 
