@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DownloadedWallpaper: Identifiable, Sendable {
     let file: URL
+    let resolvedPath: String
     var title: String
     let source: String
     let size: Int64
@@ -12,18 +13,23 @@ struct DownloadedWallpaper: Identifiable, Sendable {
     var id: String { file.path }
     var isVideo: Bool { file.pathExtension.lowercased() != "zip" }
 
-    static func scan(roots: [URL], excluding imports: Set<String>) -> [Self] {
+    static func scan(roots: [URL]) -> [Self] {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         var found: [String: Self] = [:]
         var visited = Set<String>()
+        var resolvedFolders: [URL: URL] = [:]
 
         func add(_ file: URL, title: String, source: String, animeID: Int? = nil) {
             let file = file.standardizedFileURL
-            guard found[file.path] == nil, !imports.contains(file.path), !file.lastPathComponent.hasPrefix("preview-"),
+            guard found[file.path] == nil, !file.lastPathComponent.hasPrefix("preview-"),
                   let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
                   values.isSymbolicLink != true, let bytes = values.fileSize, bytes > 0 else { return }
-            found[file.path] = Self(file: file, title: title, source: source, size: Int64(bytes),
+            let folder = file.deletingLastPathComponent()
+            let resolvedFolder = resolvedFolders[folder] ?? folder.resolvingSymlinksInPath().standardizedFileURL
+            resolvedFolders[folder] = resolvedFolder
+            let resolvedPath = resolvedFolder.appendingPathComponent(file.lastPathComponent).path
+            found[file.path] = Self(file: file, resolvedPath: resolvedPath, title: title, source: source, size: Int64(bytes),
                                     modified: values.contentModificationDate ?? .distantPast, animeID: animeID)
         }
 
@@ -34,6 +40,7 @@ struct DownloadedWallpaper: Identifiable, Sendable {
         }
 
         for root in roots.map(\.standardizedFileURL) where visited.insert(root.path).inserted {
+            guard !Task.isCancelled else { return [] }
             for video in OnlineVideo.collection {
                 add(root.appendingPathComponent(video.filename), title: video.title, source: video.provider.rawValue)
             }
@@ -59,18 +66,15 @@ struct DownloadedWallpaper: Identifiable, Sendable {
 
 struct DownloadedWallpapersView: View {
     @ObservedObject var app: WallpaperApp
-    @State private var entries: [DownloadedWallpaper] = []
     @State private var selectedForTrash: DownloadedWallpaper?
-    @State private var isScanning = true
     @State private var search = ""
     @State private var error: String?
 
-    private var visibleEntries: [DownloadedWallpaper] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty ? entries : entries.filter { $0.title.localizedStandardContains(query) }
-    }
-
     var body: some View {
+        let entries = app.downloadedEntries
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleEntries = query.isEmpty ? entries : entries.filter { $0.title.localizedStandardContains(query) }
+        let wallpaperUse = app.wallpaperUse
         VStack(spacing: 0) {
             HStack {
                 Text("\(entries.count) 个文件").font(.callout).foregroundStyle(.secondary)
@@ -78,7 +82,7 @@ struct DownloadedWallpapersView: View {
                 TextField("查找已下载", text: $search).textFieldStyle(.roundedBorder).frame(width: 165)
             }
             .padding(.horizontal, 18).padding(.top, 12).padding(.bottom, 10)
-            if isScanning && entries.isEmpty {
+            if !app.hasScannedDownloads && entries.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visibleEntries.isEmpty {
                 ContentUnavailableView(entries.isEmpty ? "暂无已下载的壁纸" : "没有匹配的文件",
@@ -88,7 +92,7 @@ struct DownloadedWallpapersView: View {
                 SlimScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(visibleEntries) { item in
-                            row(item)
+                            row(item, inUse: wallpaperUse.contains(resolvedPath: item.resolvedPath))
                             Rectangle().fill(panelSeparator).frame(height: 1).padding(.horizontal, 18)
                         }
                     }
@@ -96,11 +100,7 @@ struct DownloadedWallpapersView: View {
             }
         }
         .task(id: app.downloadRevision) {
-            isScanning = true
-            let found = await app.downloadedWallpapers()
-            guard !Task.isCancelled else { return }
-            entries = found
-            isScanning = false
+            await app.refreshDownloadedVideos()
         }
         .alert("将壁纸移到废纸篓？", isPresented: Binding(
             get: { selectedForTrash != nil }, set: { if !$0 { selectedForTrash = nil } }
@@ -117,9 +117,8 @@ struct DownloadedWallpapersView: View {
         } message: { Text(error ?? "") }
     }
 
-    private func row(_ item: DownloadedWallpaper) -> some View {
-        let inUse = app.isWallpaperInUse(item.file)
-        return HStack(spacing: 10) {
+    private func row(_ item: DownloadedWallpaper, inUse: Bool) -> some View {
+        HStack(spacing: 10) {
             if item.isVideo {
                 CachedArtwork(source: .video(item.file))
                     .frame(width: 66, height: 40)
@@ -153,7 +152,6 @@ struct DownloadedWallpapersView: View {
     private func trash(_ item: DownloadedWallpaper) {
         do {
             try app.trashMaterial(at: item.file)
-            entries.removeAll { $0.id == item.id }
         } catch {
             self.error = error.localizedDescription
         }

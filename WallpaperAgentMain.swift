@@ -4,15 +4,21 @@ import AVFoundation
 @main
 struct WallpaperAgentMain {
     @MainActor static func main() {
-        guard CommandLine.arguments.count == 2 else { return }
-        let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        guard let path = arguments.first else { return }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
         let store = WallpaperSessionStore(directory: directory)
-        guard let lease = store.acquireAgentLock() else { return }
-        defer { close(lease) }
-        guard store.current() != nil else { return }
+        let lease: Int32
+        if arguments.count == 2, arguments[1] == "--inherited-lock" {
+            guard store.acceptsInheritedAgentLock(STDIN_FILENO) else { return }
+            lease = STDIN_FILENO
+        } else {
+            guard arguments.count == 1, case let .acquired(descriptor) = try? store.acquireAgentLock() else { return }
+            lease = descriptor
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let delegate = DesktopAgent(store: store)
+        let delegate = DesktopAgent(store: store, lease: lease)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
@@ -21,14 +27,21 @@ struct WallpaperAgentMain {
 @MainActor
 private final class DesktopAgent: NSObject, NSApplicationDelegate {
     private let store: WallpaperSessionStore
+    private var lease: Int32
     private var session: WallpaperSession?
     private var playback: [CGDirectDisplayID: DesktopPlayback] = [:]
-    private var timer: Timer?
-    private var missingApplicationSince: Date?
-    private var emptyStateSince: Date?
-    private var displaysAwake = true
+    private var stateObservation: DispatchSourceFileSystemObject?
+    private var sessionTimer: Timer?
+    private var menuTimer: Timer?
+    private var menuTransitionUntil: TimeInterval = 0
+    private var missingApplication: (url: URL, deadline: TimeInterval)?
+    private var emptyStateDeadline: TimeInterval?
+    private var displaysAwake = CGDisplayIsAsleep(CGMainDisplayID()) == 0
 
-    init(store: WallpaperSessionStore) { self.store = store }
+    init(store: WallpaperSessionStore, lease: Int32) {
+        self.store = store
+        self.lease = lease
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotificationCenter.default.addObserver(self, selector: #selector(updateScreens),
@@ -36,49 +49,74 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(displaysDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(displaysDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(updateMenuBackdrops), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(checkMenuDuringTransition), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(checkMenuDuringTransition), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         reload()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.reload()
-                self?.updateMenuBackdrops()
-            }
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        timer?.invalidate()
+        stateObservation?.cancel()
+        sessionTimer?.invalidate()
+        menuTimer?.invalidate()
         removeSurfaces()
+        if lease >= 0 { close(lease) }
     }
 
     private func reload() {
-        let now = Date()
+        if stateObservation == nil {
+            stateObservation = store.observeChanges { [weak self] events in
+                guard let self else { return }
+                if !events.intersection([.delete, .rename, .revoke]).isEmpty {
+                    self.stateObservation?.cancel()
+                    self.stateObservation = nil
+                }
+                self.reload()
+            }
+        }
+        sessionTimer?.invalidate()
+        let now = ProcessInfo.processInfo.systemUptime
         guard let desired = store.current() else {
-            if session != nil {
-                session = nil
-                removeSurfaces()
-            }
-            let firstEmpty = emptyStateSince ?? now
-            emptyStateSince = firstEmpty
-            if now.timeIntervalSince(firstEmpty) >= 1.5 { NSApp.terminate(nil) }
+            session = nil
+            missingApplication = nil
+            removeSurfaces()
+            scheduleMenuCheck()
+            let deadline = emptyStateDeadline ?? now + 1.5
+            emptyStateDeadline = deadline
+            if now >= deadline { finish(after: nil) }
+            else { scheduleSessionCheck(after: deadline - now) }
             return
         }
-        emptyStateSince = nil
+        emptyStateDeadline = nil
         guard FileManager.default.fileExists(atPath: desired.application.path) else {
-            let firstMissing = missingApplicationSince ?? now
-            missingApplicationSince = firstMissing
-            if now.timeIntervalSince(firstMissing) >= 4 {
+            let deadline: TimeInterval
+            if let missingApplication, missingApplication.url == desired.application {
+                deadline = missingApplication.deadline
+            } else {
+                deadline = now + 4
+            }
+            missingApplication = (desired.application, deadline)
+            if now >= deadline {
+                guard store.current() == desired else {
+                    scheduleSessionCheck(after: 0.1)
+                    return
+                }
                 try? store.clear()
-                NSApp.terminate(nil)
+                finish(after: desired)
+            } else {
+                scheduleSessionCheck(after: deadline - now)
             }
             return
         }
-        missingApplicationSince = nil
+        missingApplication = nil
         guard FileManager.default.fileExists(atPath: desired.file.path) else {
             removeSurfaces()
             session = nil
+            scheduleMenuCheck()
+            if displaysAwake || stateObservation == nil { scheduleSessionCheck(after: 5) }
             return
         }
+        if stateObservation == nil { scheduleSessionCheck(after: 2) }
+        else if displaysAwake { scheduleSessionCheck(after: 60) }
         guard desired != session else { return }
         let needsNewSurfaces = session?.file != desired.file || session?.size != desired.size
         session = desired
@@ -88,6 +126,24 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
         } else {
             playback.values.forEach { $0.setFraming(desired.framing) }
             syncPlayback()
+            scheduleMenuCheck()
+        }
+    }
+
+    private func scheduleSessionCheck(after interval: TimeInterval) {
+        sessionTimer = schedule(after: interval) { [weak self] in self?.reload() }
+    }
+
+    private func finish(after obsoleteSession: WallpaperSession?) {
+        // A concurrent apply can reuse our lock until we release it. Recheck afterward.
+        close(lease)
+        lease = -1
+        if let latest = store.current(), latest != obsoleteSession,
+           case let .acquired(descriptor) = try? store.acquireAgentLock() {
+            lease = descriptor
+            reload()
+        } else {
+            NSApp.terminate(nil)
         }
     }
 
@@ -111,7 +167,7 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
         for id in disconnected {
             playback.removeValue(forKey: id)?.close()
         }
-        updateMenuBackdrops()
+        checkMenuDuringTransition()
         for surface in added {
             surface.show()
             if displaysAwake && !session.paused { surface.player.play() }
@@ -120,7 +176,7 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
 
     // Stage the video immediately below the visible system menu before Show Desktop
     // starts. Finder activation and Dock's transition window can both arrive too late.
-    @objc private func updateMenuBackdrops() {
+    private func updateMenuBackdrops() {
         guard displaysAwake, !playback.isEmpty,
               let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return }
         let menuLevel = Int(CGWindowLevelForKey(.mainMenuWindow))
@@ -130,6 +186,33 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
             return CGRect(dictionaryRepresentation: bounds)
         }
         playback.values.forEach { $0.updateMenuBackdrop(visibleBars: bars) }
+    }
+
+    @objc private func checkMenuDuringTransition() {
+        guard displaysAwake, !playback.isEmpty else { return }
+        menuTransitionUntil = ProcessInfo.processInfo.systemUptime + 4
+        updateMenuBackdrops()
+        scheduleMenuCheck()
+    }
+
+    private func scheduleMenuCheck() {
+        menuTimer?.invalidate()
+        guard displaysAwake, !playback.isEmpty else { return }
+        let transitioning = ProcessInfo.processInfo.systemUptime < menuTransitionUntil
+        let interval: TimeInterval = transitioning ? 0.5 : (session?.paused == true ? 15 : 5)
+        menuTimer = schedule(after: interval) { [weak self] in
+            self?.updateMenuBackdrops()
+            self?.scheduleMenuCheck()
+        }
+    }
+
+    private func schedule(after interval: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: false) { _ in
+            MainActor.assumeIsolated { action() }
+        }
+        timer.tolerance = interval * 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 
     private func removeSurfaces() {
@@ -148,10 +231,14 @@ private final class DesktopAgent: NSObject, NSApplicationDelegate {
     @objc private func displaysDidSleep() {
         displaysAwake = false
         syncPlayback()
+        scheduleMenuCheck()
+        if session != nil, missingApplication == nil, stateObservation != nil { sessionTimer?.invalidate() }
     }
 
     @objc private func displaysDidWake() {
         displaysAwake = true
+        reload()
         syncPlayback()
+        checkMenuDuringTransition()
     }
 }

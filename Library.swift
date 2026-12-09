@@ -100,7 +100,6 @@ struct LibraryView: View {
     @StateObject private var library: AnimeLibrary
     @State private var importedSize: (id: String, pixels: CGSize)?
     @State private var materialForTrash: Wallpaper?
-    @State private var scannedLocalLibrary = false
     @State private var selectedSeries = ""
     @State private var showingFavorites = false
     @State private var favoriteSearch = ""
@@ -176,7 +175,6 @@ struct LibraryView: View {
         .onChange(of: app.previewSelection?.id) { playback = PreviewPlayback() }
         .task(id: app.downloadRevision) {
             await app.refreshDownloadedVideos()
-            if !Task.isCancelled { scannedLocalLibrary = true }
         }
         .alert("将素材原文件移到废纸篓？", isPresented: Binding(
             get: { materialForTrash != nil }, set: { if !$0 { materialForTrash = nil } }
@@ -327,7 +325,7 @@ struct LibraryView: View {
         let failed = discovery != nil && library.requestedQuery == discovery && library.failedPage == .first
         let loading = discovery != nil && results == nil && !failed
         let awaitingFirstItems = discovery != nil && results?.items.isEmpty == true && results?.nextPage != nil && library.failedPage == nil
-        let scanning = !showingFavorites && app.category == .local && !scannedLocalLibrary && app.imports.isEmpty && app.downloadedVideos.isEmpty
+        let scanning = !showingFavorites && app.category == .local && !app.hasScannedDownloads && app.imports.isEmpty && app.downloadedVideos.isEmpty
         let showFirstLoad = loading || awaitingFirstItems || scanning
         let items: [LibraryItem]
         if showingFavorites {
@@ -378,14 +376,15 @@ struct LibraryView: View {
                     ForEach(items) { item in
                         let saved = app.isFavorite(item)
                         if case let .local(wallpaper) = item {
+                            let inUse = app.isListedWallpaperInUse(wallpaper.url)
                             WallpaperCard(item: item, applied: item.isApplied(app.currentWallpaper), favorite: saved,
                                           removeFavorite: { app.toggleFavorite(item) },
                                           deleteMaterial: { materialForTrash = wallpaper },
-                                          inUse: app.currentWallpaper?.url.standardizedFileURL == wallpaper.url.standardizedFileURL,
+                                          inUse: inUse,
                                           isDownloaded: app.isDownloaded(item)) {
                                 app.previewSelection = item
                             }
-                            .contextMenu { localActions(wallpaper) }
+                            .contextMenu { localActions(wallpaper, inUse: inUse) }
                             .disabled(selectingDownloads)
                         } else {
                             let selectable = !selectingDownloads || (app.transferStatus(for: item) == nil && app.existingDownload(of: item) == nil)
@@ -449,11 +448,10 @@ struct LibraryView: View {
         }
     }
 
-    @ViewBuilder private func localActions(_ wallpaper: Wallpaper) -> some View {
+    @ViewBuilder private func localActions(_ wallpaper: Wallpaper, inUse: Bool) -> some View {
         if app.isImported(wallpaper.url) {
             Button("移除导入记录（保留文件）") { app.removeImport(wallpaper.url) }
         }
-        let inUse = app.isWallpaperInUse(wallpaper.url)
         Button(inUse ? "删除素材（正在使用）" : "删除素材…", role: .destructive) { materialForTrash = wallpaper }
             .disabled(inUse)
     }
@@ -477,7 +475,7 @@ struct LibraryView: View {
                         app.toggleFavorite(item)
                     }
                     if case let .local(wallpaper) = item {
-                        Menu("管理素材") { localActions(wallpaper) }
+                        Menu("管理素材") { localActions(wallpaper, inUse: app.isListedWallpaperInUse(wallpaper.url)) }
                             .fixedSize().actionPointer()
                     }
                 }
