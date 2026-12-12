@@ -65,10 +65,13 @@ final class ReleaseUpdater: ObservableObject {
     static let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
 
     @Published private(set) var isChecking = false
+    @Published private(set) var downloadURL: URL?
+    @Published private(set) var downloading = false
     @Published var notice: Notice?
 
     func check() {
-        guard !isChecking else { return }
+        guard !isChecking, !downloading else { return }
+        downloadURL = nil
         isChecking = true
         Task {
             defer { isChecking = false }
@@ -79,14 +82,51 @@ final class ReleaseUpdater: ObservableObject {
                     throw UpdateError.invalidRelease
                 }
                 if current < latest {
+                    #if arch(arm64)
+                    let architecture = "arm64"
+                    #else
+                    let architecture = "x86_64"
+                    #endif
+                    let name = "Swayframe-\(latest.label)-\(architecture).dmg"
+                    if release.assets.contains(where: { $0.name == name }),
+                       release.assets.contains(where: { $0.name == name + ".sig" }) {
+                        downloadURL = Self.releasesPage.appendingPathComponent("download/\(release.tagName)/\(name)")
+                    }
                     notice = Notice(title: "发现新版本 \(latest.label)",
-                                    message: "当前版本 \(current.label)。在 GitHub 发布页下载安装包即可更新。",
+                                    message: downloadURL == nil ? "发布页尚未提供适用于本机的签名安装包。" : "验证通过后将在访达中显示安装包。",
                                     releasePage: Self.releasesPage.appendingPathComponent("tag/\(release.tagName)"))
                 } else {
                     notice = Notice(title: "已是最新版本", message: "当前版本 \(current.label)", releasePage: nil)
                 }
             } catch {
                 notice = Notice(title: "暂时无法检查更新", message: error.localizedDescription, releasePage: Self.releasesPage)
+            }
+        }
+    }
+
+    func downloadVerified() {
+        guard let url = downloadURL, !isChecking, !downloading else { return }
+        downloading = true
+        Task {
+            defer { downloading = false }
+            do {
+                let (file, response) = try await URLSession.shared.download(from: url)
+                defer { try? FileManager.default.removeItem(at: file) }
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.releaseUnavailable }
+                try await UpdateSignature.verify(file, from: url)
+                let image = file.appendingPathExtension("dmg")
+                try FileManager.default.moveItem(at: file, to: image)
+                defer { try? FileManager.default.removeItem(at: image) }
+                try UpdateSignature.verifyDiskImage(image)
+                let folder = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
+                                                         appropriateFor: nil, create: true)
+                let destination = folder.appendingPathComponent(url.lastPathComponent)
+                try FileManager.default.moveItem(at: image, to: destination)
+                downloadURL = nil
+                notice = Notice(title: "签名校验通过，请打开安装包更新", message: "", releasePage: nil)
+                NSWorkspace.shared.activateFileViewerSelecting([destination])
+            } catch {
+                notice = Notice(title: "下载或校验失败", message: error.localizedDescription, releasePage: Self.releasesPage)
             }
         }
     }

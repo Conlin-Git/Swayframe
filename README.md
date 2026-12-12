@@ -35,10 +35,16 @@
 bash scripts/build.sh
 ```
 
-应用默认使用本机临时签名，构建也支持通过 `WALLPAPER_SIGNING_IDENTITY` 指定 Developer ID。发布时先更新 `Info.plist` 的版本及构建号，并提交到 GitHub。用对应版本的 tag 创建 GitHub Release，同时上传 `build` 内同版本的 DMG。以 v1.7.0 为例。
+应用、屏保、壁纸助手和 DMG 使用同一张品牌证书签名。在「关于」中点击「下载并验签」，校验通过后在访达中打开 DMG 安装。
 
-```sh
-gh release create v1.7.0 build/Swayframe-1.7.0-arm64.dmg \
-  --repo Conlin-Git/Swayframe --target main \
-  --title 'Swayframe 1.7.0' --notes '统一原生图库，支持批量导入。'
+## 签名与发版
+
+构建正式应用需要本项目的品牌证书和私钥。签名指纹、仓库与产物路径见 [release.conf](scripts/release.conf)。证书缺失时构建停止。请保留 Bundle ID 和签名身份，避免影响已有系统授权。自签名无法替代 Apple 公证。
+
+请把 Sparkle 的 `generate_keys` 和 `sign_update` 放在 `~/Library/Developer/Sparkle/bin`，或设置 `SPARKLE_BIN`。脚本使用钥匙串中的更新密钥，为每个安装包生成同名 `.sig`。应用内下载会在使用安装包前验证 Ed25519 签名。发布前递增版本号和构建号。
+
+```bash
+./scripts/release.sh package   # 只在本地构建、打包并验签
+./scripts/release.sh verify    # 复验本地产物
+./scripts/release.sh publish   # 提交并推送后，重新打包并创建 GitHub Release
 ```

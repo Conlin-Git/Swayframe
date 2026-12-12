@@ -275,10 +275,10 @@ struct AboutWallpaperView: View {
     }
 
     @ViewBuilder private var updateRow: some View {
-        if updater.isChecking {
+        if updater.isChecking || updater.downloading {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在检查更新…").foregroundStyle(.secondary)
+                Text(updater.downloading ? "正在下载并校验签名…" : "正在检查更新…").foregroundStyle(.secondary)
             }
             .frame(minHeight: 27)
         } else {
@@ -290,6 +290,9 @@ struct AboutWallpaperView: View {
                             .background(panelAccent.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(SurfaceButtonStyle(radius: 7))
+                    if updater.downloadURL != nil {
+                        Button("下载并验签", action: updater.downloadVerified)
+                    }
                     if let page = updater.notice?.releasePage {
                         Link("打开发布页", destination: page)
                             .actionPointer()

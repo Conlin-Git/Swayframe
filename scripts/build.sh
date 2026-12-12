@@ -2,6 +2,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ "${1:-}" != --app-only ]]; then exec bash "$root/scripts/release.sh" package; fi
 build="$root/build"
 plist="$root/Info.plist"
 name=$(/usr/libexec/PlistBuddy -c 'Print CFBundleName' "$plist")
@@ -29,7 +30,7 @@ rm "$stage/icon-info.plist"
 
 xcrun swiftc -swift-version 6 -warnings-as-errors -O -parse-as-library \
   -target "$arch-apple-macos14.0" -module-cache-path "$build/swift-cache" \
-  "$root/Main.swift" "$root/ScreenSaverMedia.swift" "$root/ScreenSaverIntegration.swift" "$root/Wallpaper.swift" "$root/Library.swift" "$root/InterfaceStyle.swift" "$root/SlimScrollView.swift" "$root/ReleaseUpdater.swift" \
+  "$root/Main.swift" "$root/ScreenSaverMedia.swift" "$root/ScreenSaverIntegration.swift" "$root/Wallpaper.swift" "$root/Library.swift" "$root/InterfaceStyle.swift" "$root/SlimScrollView.swift" "$root/ReleaseUpdater.swift" "$root/UpdateSignature.swift" \
   "$root/AnimeCatalog.swift" "$root/AnimeSeriesDirectory.swift" "$root/AnimeGallery.swift" \
   "$root/ThumbnailCache.swift" "$root/AuxiliaryViews.swift" "$root/ResumableTransfer.swift" "$root/SettingsView.swift" "$root/ExternalAnimeCatalog.swift" \
   "$root/DesktopSurface.swift" "$root/WallpaperPlayerView.swift" "$root/WallpaperSession.swift" "$root/DownloadedWallpapers.swift" "$root/VideoArchive.swift" \
@@ -51,20 +52,18 @@ xcrun swiftc -swift-version 6 -warnings-as-errors -O -parse-as-library \
   "$root/SwayframeScreenSaver.swift" "$root/WallpaperPlayerView.swift" "$root/ScreenSaverMedia.swift" \
   -framework ScreenSaver -o "$saver/Contents/MacOS/SwayframeSaver"
 
+source "$root/scripts/release.conf"
+identity="${WALLPAPER_SIGNING_IDENTITY:-$identity}"
+[[ "$identity" != - ]] || { echo "请指定固定的代码签名证书。" >&2; exit 1; }
+flags=(--force --sign "$identity")
 if [[ -n "${WALLPAPER_SIGNING_IDENTITY:-}" ]]; then
-  codesign --force --options runtime --timestamp --sign "$WALLPAPER_SIGNING_IDENTITY" "$saver"
-  codesign --force --options runtime --timestamp --sign "$WALLPAPER_SIGNING_IDENTITY" "$staged_app/Contents/Helpers/SwayframeWallpaperAgent"
-  codesign --force --options runtime --timestamp --sign "$WALLPAPER_SIGNING_IDENTITY" "$staged_app"
-else
-  codesign --force --sign - "$saver"
-  codesign --force --sign - "$staged_app/Contents/Helpers/SwayframeWallpaperAgent"
-  codesign --force --sign - "$staged_app"
+  flags+=(--options runtime --timestamp)
 fi
-codesign --verify --strict "$staged_app"
+codesign "${flags[@]}" "$saver"
+codesign "${flags[@]}" "$staged_app/Contents/Helpers/SwayframeWallpaperAgent"
+codesign "${flags[@]}" "$staged_app"
+codesign --verify --deep --strict "$staged_app"
 
-ln -s /Applications "$stage/Applications"
-dmg="$build/$name-$version-$arch.dmg"
-hdiutil create -ov -volname "$name $version" -srcfolder "$stage" -format UDZO "$dmg"
-hdiutil verify "$dmg"
-
-printf '%s\n' "$dmg"
+destination="$staging/$name.app"
+rm -rf "$destination"
+mv "$staged_app" "$destination"
